@@ -1,0 +1,674 @@
+# AI Grid on AWS — 4-cluster install guide
+
+A complete, ordered runbook for standing up a RedHat AI Grid across **four
+self-managed OpenShift (IPI) clusters on AWS**: one dedicated ACM hub and three
+spokes (one ingress, two inference). Grid **v0.3.0-rc.3**, Local membership, ACM
+**2.17.3**, delivered entirely by this GitOps repo.
+
+This repo is **pure GitOps configuration — it does not provision clusters.** You
+provision each OpenShift cluster, then this guide sets it up. It is arranged in
+**build order**: get the hub fully running first, then create and onboard each
+spoke in turn (ingress, inference-1, inference-2). Models use the bundled CPU
+sample (`facebook-opt-125m`), which exercises the whole grid path with no GPU
+operator.
+
+For the generic, topology-agnostic flow see [getting started](README.md),
+[hub onboarding](hub-onboarding/README.md),
+[cluster onboarding](cluster-onboarding/README.md) and
+[AI project onboarding](ai-project-onboarding/README.md). This guide stitches
+those into one procedure for this specific layout.
+
+## 0. Topology
+
+| Cluster | ACM cluster-name | Role labels | Runs |
+|---|---|---|---|
+| Hub | `hub` (`local-cluster`) | **none** (never labelled) | ACM, Argo CD, cert-manager, grid-bootstrap (gridId + grid CA), MaaS shared state (maas-db **primary**, Keycloak, Limitador Redis), provider console + catalog, ODF |
+| Ingress | `ingress-1` | `ai-grid/enabled=true` `ai-grid/role=ingress` | RHOAI + MaaS + tenant portal, consumer gateway, tenant Policy, maas-db **read replica**. Users enter here. No models |
+| Inference | `inference-1` | `ai-grid/enabled=true` `ai-grid/role=inference` | RHOAI without MaaS, grid operator + provider gateway, the models |
+| Inference | `inference-2` | `ai-grid/enabled=true` `ai-grid/role=inference` | Same as `inference-1` |
+
+Pick short, stable, DNS-1123 cluster names — **not** a kubeconfig context or an
+infrastructure hostname. The hub is a dedicated manager: it is never labelled
+`ai-grid/enabled` (that label alone would make it a grid site).
+
+```mermaid
+flowchart TB
+    subgraph HUB["🧭 Hub cluster — dedicated ACM hub (never labelled)"]
+      ACM["ACM 2.17.3 + Argo CD<br/>grid-bootstrap: gridId + grid CA"]
+      MAAS["MaaS shared state<br/>maas-db PRIMARY · Keycloak · Limitador Redis"]
+      CON["Provider console + catalog · ODF"]
+    end
+
+    subgraph ING["🚪 ingress-1 — ai-grid/role=ingress"]
+      CG["RHOAI + MaaS + tenant portal<br/>consumer gateway · tenant Policy<br/>maas-db READ REPLICA"]
+    end
+
+    subgraph INF1["⚙️ inference-1 — ai-grid/role=inference"]
+      PG1["RHOAI (no MaaS)<br/>grid operator + provider gateway<br/>models (facebook-opt-125m, CPU)"]
+    end
+
+    subgraph INF2["⚙️ inference-2 — ai-grid/role=inference"]
+      PG2["RHOAI (no MaaS)<br/>grid operator + provider gateway<br/>models (facebook-opt-125m, CPU)"]
+    end
+
+    TENANT(["👤 Tenant user"]) -->|HTTPS| CG
+
+    ACM -. "ACM policies + Argo (GitOps):<br/>identity, CA, GridNetwork, RHOAI by role" .-> ING
+    ACM -.-> INF1
+    ACM -.-> INF2
+
+    CG ==>|"inference request<br/>mTLS via site router :443 (TLS passthrough)"| PG1
+    CG ==>|mTLS :443| PG2
+
+    CG <-->|Submariner + Globalnet| MAAS
+    PG1 <-->|Submariner| MAAS
+    PG2 <-->|Submariner| MAAS
+
+    classDef hub fill:#fde,stroke:#c39;
+    classDef site fill:#def,stroke:#39c;
+    class HUB hub;
+    class ING,INF1,INF2 site;
+```
+
+**Legend** — dotted = ACM/GitOps control plane (hub → sites); thick solid =
+inference data path (ingress → inference over mTLS on 443); thin double =
+Submariner overlay to the hub's MaaS shared state.
+
+## 1. Prerequisites (shared across all four clusters)
+
+### Credentials you bring
+
+- A **fork** of this repository the hub's Argo CD can read.
+- Pull credentials, given once to the bootstrap script as environment variables:
+  - `RHOAI_QUAY_PULL_SECRET` — base64 of `user:password` for quay.io/rhoai.
+  - `RHOAI_STAGE_PULL_SECRET` — base64 of `user:password` for
+    registry.stage.redhat.io (pre-release model images pulled through the rhaii
+    mirror).
+- A GitHub **catalog token** for the provider console — created later, in
+  [§3.5](#35-create-the-provider-console-secrets).
+
+### Repos you fork
+
+The GitOps config references **three** GitHub repos, and
+`scripts/set-tenant-repo.sh` rewrites only the first:
+
+- **`ai-grid-cluster-gitops`** (this repo) — **required**. `set-tenant-repo.sh`
+  ([§3.2](#32-configure-the-fork-and-bootstrap-the-hub)) repoints every Argo
+  source in it to your fork. This alone is enough to bootstrap the hub, run all
+  three sites, and deploy the **CPU sample model**
+  ([§5.5](#55-deploy-the-cpu-sample-model)). The sample model is delivered from
+  this repo, so the end-to-end proof needs nothing else forked.
+- **`ai-grid-shared-catalog`** — **only if you will use the provider console or
+  catalog-driven model deploys**. The console backend *commits* models and
+  subscriptions here, and Argo reads it. `set-tenant-repo.sh` does **not** touch
+  it (different repo name), and you cannot grant yourself write access to
+  `ai-grid-cloud`'s copy, so you must fork it and repoint its references by hand —
+  see [§3.5](#35-create-the-provider-console-secrets). Skip it entirely if you
+  deploy models only with the direct `LLMInferenceService` path.
+- **`ai-grid-provider-console`** — **do not fork**. It is the console's
+  read-only chart/image source; leave it pointing at upstream.
+
+### What each of the four AWS clusters must provide
+
+This is the "will it actually work" checklist. The AI Grid relies on every item.
+
+- **A default StorageClass** (AWS EBS `gp3-csi` is fine). RHOAI monitoring claims
+  **20Gi** (metrics) and **10Gi** (traces) on every site; the ingress site's
+  maas-db read replica claims **20Gi**. The sample models pull weights at start
+  and claim nothing. **No extra data disks** — the ODF in this repo is MCG-only
+  (NooBaa object storage, `reconcileStrategy: standalone`), not a Ceph cluster.
+- **Two worker nodes usable as Submariner gateways**, plus the AWS
+  **Submariner cloud prerequisites**. Every managed cluster (hub included) gets
+  the Submariner add-on with two gateways and Globalnet (global CIDR range
+  `242.0.0.0/8`, so cluster CIDRs may overlap safely). The add-on has **no cloud
+  credentials**, so it cannot open ports or label nodes for you. Ensure the AWS
+  security-group rules between gateway nodes allow NAT-T **UDP 4500**,
+  encapsulation **UDP 4800**, and gateway metrics **TCP 8080**, per Submariner's
+  AWS "prepare cloud" documentation. You label the gateway nodes by hand per
+  cluster (§3.4 for the hub; each spoke's own gateway step).
+- **No MetalLB / load-balancer pool.** `SubmarinerConfig` sets
+  `loadBalancerEnable: true` and AWS provides load balancers, so do **not** set
+  `ai-grid/metallb-pool` on any cluster — that label is only for bare-metal sites.
+- **A default router the other clusters can reach on 443 with TLS passthrough.**
+  The AWS default IngressController (public NLB/classic LB) satisfies this.
+  Peers dial the provider gateway through it.
+- **DNS that answers AAAA correctly.** The router's wildcard names must return
+  **NODATA** (NOERROR with an empty answer) for AAAA when there is no IPv6
+  address — **never NXDOMAIN while an A record exists**. The grid operator is a
+  static musl binary whose resolver fails the entire lookup if either parallel
+  query returns NXDOMAIN, which leaves every GridSite `Connecting`. AWS Route53
+  returns NODATA for a missing AAAA on an IPv4-only record (correct). Verify:
+
+  ```bash
+  dig AAAA router-default.apps.<cluster>.<domain>   # expect NOERROR, empty answer
+  ```
+
+- **Capacity for the CPU sample models** on each inference cluster: three
+  replicas of 1 CPU and 10Gi memory.
+- **No registry setup.** Policies deliver the pull secrets and the image mirror
+  to every cluster. Applying the mirror reboots each node once.
+
+### Self-managed IPI notes
+
+- ACM creates the `redhat-ai-grid` and `redhat-ods-operator` namespaces
+  automatically. **Do not** precreate them, and **skip** the
+  `ai-grid/platform-namespaces` and `ai-grid/platform-cert-manager` labels — both
+  are only for managed OpenShift (ROSA/OSD) or clusters that already run the
+  platform cert-manager Operator.
+- On a self-managed cluster the `rhoai` chart installs its own cert-manager and
+  creates `openshift-operators-redhat` itself.
+- Each cluster uses a **dedicated** topology (separate control-plane and worker
+  machine pools). IPI taints the masters `node-role.kubernetes.io/master:NoSchedule`,
+  so workloads schedule on the workers automatically. **Do not untaint the
+  masters** — especially on the hub, where ACM observability must not compete
+  with etcd/apiserver. Need more room? Scale the worker MachineSet.
+
+## 2. Build order
+
+Build and onboard the clusters one at a time, in this order. Each step is
+self-contained; a spoke is imported and labelled independently of the others.
+
+1. **Hub** — provision, bootstrap, verify, create console secrets ([§3](#3-hub)).
+2. **Spoke 1 → ingress** — provision, import, label, verify ([§4](#4-spoke-1--ingress)).
+3. **Spoke 2 → inference-1** — provision, import, label, deploy model, verify
+   ([§5](#5-spoke-2--inference-1)).
+4. **Spoke 3 → inference-2** — repeat §5 ([§6](#6-spoke-3--inference-2)).
+
+Two ordering facts worth knowing:
+
+- **Ingress before inference is fine.** The ingress consumer gateway simply has
+  no inference backends to route to until an inference site joins — nothing
+  blocks it.
+- **The provider console is hub-side**, so its Secrets are created in the hub
+  phase (§3.5). Its **Clusters page fills in as each spoke is imported**, so that
+  particular verification completes later — expected, not a problem.
+- **The first full end-to-end check** (tenant → ingress → inference, the MaaS
+  smoke test) needs ingress **and** at least one inference, so it lands after
+  inference-1 (§5.6).
+
+## 3. Hub
+
+### 3.1 Provision the hub cluster
+
+Install with `openshift-install create cluster` (IPI) on AWS in its own base
+domain / Route53 zone. The hub carries the heaviest load (ACM MultiClusterHub +
+ACM Observability + Argo CD + maas-db primary + Keycloak + Redis + console +
+NooBaa + Loki), so size its worker pool up. Recommended `install-config.yaml`:
+
+```yaml
+compute:
+- architecture: amd64
+  hyperthreading: Enabled
+  name: worker
+  platform:
+    aws:
+      type: m5.4xlarge        # 16 vCPU / 64 GiB
+      zones: [ca-central-1a, ca-central-1b, ca-central-1d]
+  replicas: 5
+controlPlane:
+  architecture: amd64
+  hyperthreading: Enabled
+  name: master
+  platform:
+    aws:
+      type: m5.2xlarge        # 8 vCPU / 32 GiB
+      zones: [ca-central-1b, ca-central-1a, ca-central-1d]
+      rootVolume:
+        size: 120
+        type: gp3
+  replicas: 3
+```
+
+- `m6i.4xlarge` is a newer, better price/performance drop-in if you are not
+  pinned to m5.
+- Set **`gp3-csi` as the default StorageClass**. No extra data disks (ODF is
+  MCG-only).
+- Keep the dedicated topology; do not untaint masters (see §1 IPI notes).
+
+Confirm the cluster meets the [§1 checklist](#what-each-of-the-four-aws-clusters-must-provide)
+before continuing.
+
+### 3.2 Configure the fork and bootstrap the hub
+
+1. Clone your fork and **audit the hub administrator list**. Every username in
+   [cluster-config/cluster-admins.yaml](../../cluster-config/cluster-admins.yaml)
+   receives OpenShift cluster-admin and Argo CD administrator access on the hub.
+   The supplied file is populated and overrides the empty list in
+   `cluster-config/values.yaml`. Keep only your intended administrators, or set
+   `cluster_admins: []`.
+
+   ```bash
+   git clone https://github.com/<you>/ai-grid-cluster-gitops.git
+   cd ai-grid-cluster-gitops
+   ```
+
+2. Point every Argo source at your fork, commit the reviewed admin list with it,
+   and push:
+
+   ```bash
+   scripts/set-tenant-repo.sh https://github.com/<you>/ai-grid-cluster-gitops.git main
+   git commit -am "Configure fork sources and hub administrators"
+   git push
+   scripts/set-tenant-repo.sh --check
+   ```
+
+   Use your **actual fork URL** (e.g.
+   `https://github.com/mpaulgreen/ai-grid-cluster-gitops.git`) and **your
+   deployment branch** — the branch you push to the fork and that Argo tracks.
+   Replace `main` with whatever branch you will deploy; if your work is on, say,
+   `setup`, pass `setup` and push that branch to the fork.
+
+   Argo reads the sources **from the fork on that branch**, so the rewritten
+   sources must be committed and pushed to the fork **before** you run
+   `bootstrap.sh`. `set-tenant-repo.sh --check` must report every file pointing at
+   your fork (not `ai-grid-cloud`) before you continue.
+
+3. Log in to the **hub** as cluster-admin (self-managed IPI: do **not** precreate
+   namespaces):
+
+   ```bash
+   oc login --server=https://api.<hub-domain>:6443 -u <cluster-admin>
+   ```
+
+4. Export the pull secrets and bootstrap with the dedicated-hub profile:
+
+   ```bash
+   export RHOAI_QUAY_PULL_SECRET=<base64 of user:password for quay.io/rhoai>
+   export RHOAI_STAGE_PULL_SECRET=<base64 of user:password for registry.stage.redhat.io>
+   BOOTSTRAP_PROFILE=dedicated-hub ./bootstrap.sh
+   ```
+
+   If you are already logged in to `quay.io` with `podman` (or `docker`), derive
+   `RHOAI_QUAY_PULL_SECRET` straight from your stored login — the `auth` field is
+   exactly `base64(user:password)`:
+
+   ```bash
+   export RHOAI_QUAY_PULL_SECRET=$(jq -r '.auths["quay.io"].auth' ~/.config/containers/auth.json)
+   ```
+
+   On a **dedicated hub** `RHOAI_STAGE_PULL_SECRET` is optional — the hub runs no
+   `rhaii*` model-runtime images, so bootstrap needs only `RHOAI_QUAY_PULL_SECRET`
+   (for the grid-enrollment image). Add the stage secret before onboarding the
+   inference sites (§5), by re-running
+   [apps/rhoai-prerequisites/create-hub-secret.sh](../../apps/rhoai-prerequisites/create-hub-secret.sh)
+   with both secrets set; the `rhoai-prerequisites` Policy then distributes it.
+
+   `bootstrap.sh` installs the openshift-gitops-operator Subscription, waits for
+   the Argo CRDs and the `openshift-gitops` Argo CD instance, sets the Argo
+   application-controller's resources from
+   [apps/gitops-config/manifests/argocd.yaml](../../apps/gitops-config/manifests/argocd.yaml),
+   applies the dedicated-hub root ApplicationSet
+   ([bootstrap/dedicated-hub/applicationset.yaml](../../bootstrap/dedicated-hub/applicationset.yaml)),
+   enables the GitOps console plugin, and seeds the hub-side Quay credential.
+
+   The dedicated-hub profile sets two grid-bootstrap values for a **new grid on
+   its own hub**: CA `mode: Generate` and `createClusterSetBinding: true`.
+   **Keep `Generate` for the life of the hub** — its CA is a cert-manager
+   Certificate. The profile also auto-deploys `cluster-config`, which grants the
+   reviewed admin list.
+
+5. Run the hub readiness check (registration prerequisites only — it does not
+   verify MultiClusterHub completion or Argo cluster registration):
+
+   ```bash
+   docs/acm/cluster-onboarding/check-hub-ready.sh --hub-context <hub-context>
+   ```
+
+### 3.3 Verify ACM, Argo and grid-bootstrap
+
+ACM installation continues asynchronously after bootstrap. Check:
+
+- An Argo CD **Application for each app** the dedicated-hub root generates, each
+  **Synced and Healthy** (the `console` app only after
+  [§3.5](#35-create-the-provider-console-secrets)):
+
+  `acm`, `acm-models`, `ai-grid-policies`, `ai-grid-spokes`, `ai-grid-usage-logs`,
+  `argo-registration`, `cert-manager`, `cluster-config`, `console`,
+  `external-secrets`, `gitops-config`, `grid-bootstrap`, `keycloak`,
+  `limitador-redis`, `maas-db`, `metallb`, `rhoai`, `rhoai-prerequisites`, plus
+  the list-generated `ai-grid-o11y`, the matrix-generated `odf`, and the
+  `dedicated-hub-root` Application itself.
+
+  ```bash
+  oc -n openshift-gitops get applications
+  ```
+
+- `MultiClusterHub` **Running**; `local-cluster` joined and available. **Do not**
+  label `local-cluster` with `ai-grid/enabled`.
+- The `grid-bootstrap-state` ConfigMap holds the `gridId`, and the grid CA is
+  generated.
+- **ODF timing:** `odf` appears only after `local-cluster` registration carries
+  the `openshiftVersion-major-minor` label, so its operator channel matches the
+  hub's OpenShift version. Until then ODF is absent and ACM observability may
+  wait for its object storage. Confirm `acm` and `argo-registration` exist
+  first, then check registration and the version label if `odf` does not appear.
+  (An ApplicationSet success condition alone does not confirm the Applications
+  were generated.)
+
+The hub runs the MaaS shared state itself (maas-db primary, Keycloak, Limitador
+Redis). Do **not** also label a site `ai-grid/external-services=true`; that is
+the alternative layout for holding the state on a site instead, and the two must
+not both be used.
+
+### 3.4 Label the hub's Submariner gateways
+
+The hub is a Submariner member too — sites reach the maas-db primary and the
+enrollment service over it. Label two hub workers:
+
+```bash
+oc label node <hub-worker-1> <hub-worker-2> submariner.io/gateway=true
+```
+
+### 3.5 Create the provider console secrets
+
+The `console` app's pod does not start until three Secrets exist, and no one can
+sign in until its OAuthClient exists. None of them is in Git; create them once.
+(The console's **Clusters page** stays empty until you import spokes in §4–§6 —
+that is expected.)
+
+> **Fork precondition (catalog repo).** The console backend commits to
+> `ai-grid-shared-catalog`, which `set-tenant-repo.sh` did **not** repoint — it
+> still points at `ai-grid-cloud`, where you have no write access. Before this
+> step, **fork `ai-grid-shared-catalog`** and change these references to your
+> catalog fork, then commit and push them with your other fork changes on your
+> deployment branch:
+>
+> - [apps/console/application.yaml](../../apps/console/application.yaml) →
+>   `backend.git.url` (the `ai-grid-shared-catalog` URL; leave the
+>   `ai-grid-provider-console.git` source above it at upstream).
+> - [apps/acm-models/hub/catalog-03-appprojects.yaml](../../apps/acm-models/hub/catalog-03-appprojects.yaml)
+>   and
+>   [catalog-04-applicationsets.yaml](../../apps/acm-models/hub/catalog-04-applicationsets.yaml)
+>   → every `ai-grid-shared-catalog` `repoURL`.
+>
+> Skip this whole step if you deploy models only with the direct
+> `LLMInferenceService` path ([§5.5](#55-deploy-the-cpu-sample-model)) — it needs
+> no catalog and no console.
+
+1. Someone with write access to **your catalog fork** (`backend.git.url` in
+   [apps/console/application.yaml](../../apps/console/application.yaml), the same
+   URL as `apps/acm-models/hub/catalog-*`) creates a **fine-grained GitHub
+   personal access token**: resource owner your fork's owner/organization,
+   repository access only that catalog fork, repository permission
+   `Contents: Read and write`, nothing else. Save it to a file outside any git
+   checkout, `chmod 600`. Anyone holding it can change models and subscriptions
+   on every cluster — never give it access to this repo.
+2. Wait until Argo CD has created the console Route:
+
+   ```bash
+   oc -n ai-grid-provider-console get route ai-grid-provider-console
+   ```
+
+3. As a hub cluster-admin, from a checkout of this repo, run the script. On
+   self-managed OpenShift the hub's ingress certificate is usually **not** signed
+   by a public CA, so also point `CURL_CA_BUNDLE` at the ingress CA and send the
+   backend to Keycloak in-cluster:
+
+   ```bash
+   AI_GRID_GIT_TOKEN_FILE=/path/to/token-file \
+   CURL_CA_BUNDLE=/path/to/ingress-ca.crt \
+   KEYCLOAK_BACKEND_URL=http://keycloak.maas-db.svc:8080 \
+   apps/console/create-secrets.sh
+   ```
+
+   (If the hub's ingress uses a publicly trusted certificate, omit the last two.)
+   The script creates the OAuthClient and its proxy Secret, the backend's
+   Keycloak user in realm `saas`, and `ai-grid-backend-git` from the token file,
+   then restarts the console. It is safe to rerun and prints no secret value.
+   `HUB_CONTEXT` picks a kubeconfig context other than the current one.
+
+4. Open the Route's URL and sign in with an OpenShift login.
+
+Verify: the console pod is Ready (the Clusters and Organizations pages populate
+as spokes join and organizations are created):
+
+```bash
+oc -n ai-grid-provider-console get pods
+```
+
+## 4. Spoke 1 — ingress
+
+### 4.1 Provision the spoke
+
+Install the cluster with `openshift-install` (IPI) on AWS. The ingress site runs
+RHOAI + MaaS + the tenant portal + consumer gateway + the maas-db read replica,
+but **no models**, so a standard worker pool is enough:
+
+- Workers: **3 × `m5.2xlarge`** (8 vCPU / 32 GiB). Masters: 3 × `m5.2xlarge`.
+- `gp3-csi` default StorageClass; dedicated topology (do not untaint masters).
+
+Confirm it meets the [§1 checklist](#what-each-of-the-four-aws-clusters-must-provide).
+
+### 4.2 Import the spoke into ACM
+
+Provide one kubeconfig that holds **both** the hub and the spoke contexts, then:
+
+```bash
+export HUB_CONTEXT='<hub-context>'
+export SPOKE_CONTEXT='<ingress-1-context>'
+export CLUSTER_NAME='ingress-1'
+
+docs/acm/cluster-onboarding/import-managed-cluster.sh \
+  --hub-context "$HUB_CONTEXT" \
+  --spoke-context "$SPOKE_CONTEXT" \
+  --cluster-name "$CLUSTER_NAME"
+# review the summary, then rerun the command with --yes
+```
+
+The script creates the accepted `ManagedCluster`, waits for the hub's generated
+import Secret, applies the generated CRDs and `import.yaml` to the spoke, waits
+for `ManagedClusterJoined`, enables the `application-manager` add-on, and waits
+for Argo CD's cluster Secret. It is safe to rerun after a partial import and
+does **not** fall back to `clusteradm` on an ACM/MCE hub. Treat the generated
+import bundle as a credential — do not run the script under shell tracing.
+
+The spoke joins the `global` ClusterSet;
+[apps/acm-models/hub/gitops-cluster.yaml](../../apps/acm-models/hub/gitops-cluster.yaml)
+registers it with Argo CD, and the hub's `search-collector` Policy
+([apps/acm/manifests/search](../../apps/acm/manifests/search)) adds the Search
+collector within a minute. Verify on the hub:
+
+```bash
+kubectl --context "$HUB_CONTEXT" get managedclusters
+kubectl --context "$HUB_CONTEXT" -n "$CLUSTER_NAME" get managedclusteraddon search-collector
+```
+
+### 4.3 Label the spoke's Submariner gateways
+
+The add-on cannot label nodes itself. Label two workers on this spoke:
+
+```bash
+oc --context "$SPOKE_CONTEXT" label node <worker-1> <worker-2> submariner.io/gateway=true
+```
+
+### 4.4 Set the role to ingress
+
+No cluster-specific file goes into Git — the label drives the whole fan-out:
+
+```bash
+oc label managedcluster ingress-1 ai-grid/enabled=true ai-grid/role=ingress
+```
+
+Within about a minute the ingress Placements generate this cluster's
+Applications: `rhoai` (ingress role), the `maas-db` **read replica**, and the
+tenant Policy. Application names carry the cluster name.
+
+When a site becomes ingress, the `rhoai-ingress-clusters` Policy automatically
+delivers the MaaS home's (the hub's) ingress CA to Authorino and the tenant
+console's auth proxy — nothing to run by hand. See "Trusting the MaaS home's
+ingress CA" in [cluster onboarding](cluster-onboarding/README.md).
+
+Two optional labels, both usually unnecessary on AWS:
+
+- **`ai-grid/machine-network`** — only if a site's provider gateway sees peers as
+  **node machine addresses** (a host-network router). The AWS default router is
+  on the cluster network, so normally skip this. If GridSites stay `Connecting`
+  after everything else is healthy, inspect what the gateway receives
+  (`ovs-appctl dpctl/dump-conntrack` in the gateway node's `ovnkube-node` pod)
+  and, if needed, set the label with the IPv4 CIDR using `_` for `/`, e.g.
+  `oc label managedcluster ingress-1 ai-grid/machine-network=192.0.2.0_24`,
+  before (re)setting the role.
+- **`ai-grid/metallb-pool`** — skip (AWS has load balancers; see §1).
+
+### 4.5 Verify the ingress site
+
+- On the hub, its Applications are Synced and Healthy:
+
+  ```bash
+  oc -n openshift-gitops get applications | grep ingress-1
+  ```
+
+- On the site: RHOAI is up, the MaaS portal Route exists, the maas-db replica
+  pod is Running, and the tenant Policy reports Compliant on the hub.
+- Its `GridNetwork` is **Active** with the grid ID (`oc get gridnetwork` on the
+  site).
+
+## 5. Spoke 2 — inference-1
+
+### 5.1 Provision the spoke
+
+Install the cluster with `openshift-install` (IPI) on AWS. The inference site
+runs RHOAI (no MaaS) + the grid operator + provider gateway + the CPU model
+(three replicas of 1 CPU / 10Gi):
+
+- Workers: **3 × `m5.2xlarge`** for the CPU sample — add workers (or a GPU pool)
+  per real model. Masters: 3 × `m5.2xlarge`.
+- `gp3-csi` default StorageClass; dedicated topology (do not untaint masters).
+
+Confirm it meets the [§1 checklist](#what-each-of-the-four-aws-clusters-must-provide).
+
+### 5.2 Import the spoke into ACM
+
+Same procedure as [§4.2](#42-import-the-spoke-into-acm), with this cluster's name
+and context (the script details and the bundle-is-a-credential caution apply
+unchanged):
+
+```bash
+export HUB_CONTEXT='<hub-context>'
+export SPOKE_CONTEXT='<inference-1-context>'
+export CLUSTER_NAME='inference-1'
+
+docs/acm/cluster-onboarding/import-managed-cluster.sh \
+  --hub-context "$HUB_CONTEXT" \
+  --spoke-context "$SPOKE_CONTEXT" \
+  --cluster-name "$CLUSTER_NAME"
+# review the summary, then rerun the command with --yes
+
+kubectl --context "$HUB_CONTEXT" -n "$CLUSTER_NAME" get managedclusteraddon search-collector
+```
+
+### 5.3 Label the spoke's Submariner gateways
+
+```bash
+oc --context "$SPOKE_CONTEXT" label node <worker-1> <worker-2> submariner.io/gateway=true
+```
+
+### 5.4 Set the role to inference
+
+```bash
+oc label managedcluster inference-1 ai-grid/enabled=true ai-grid/role=inference
+```
+
+Within about a minute the inference Placements generate this cluster's
+Applications: `rhoai` (inference role, no MaaS), `grid-provider-gateway`, and the
+sample model. The optional `ai-grid/machine-network` note in
+[§4.4](#44-set-the-role-to-ingress) applies here too if GridSites stay
+`Connecting`.
+
+### 5.5 Deploy the CPU sample model
+
+Models reach the inference sites either through the provider console (which
+writes to the catalog repository) or by committing an `LLMInferenceService` to a
+namespace labelled `grid.opendatahub.io/allowed=true`. The catalog deploys into
+`ai-grid-internal-models`, which is created already labelled.
+
+> **Fork note.** The direct `LLMInferenceService` path below is
+> **fork-independent**: the sample model is delivered from this repo, which
+> `set-tenant-repo.sh` already repointed to your fork, so no catalog fork is
+> needed. Deploying through the provider console instead requires the catalog
+> fork from [§3.5](#35-create-the-provider-console-secrets).
+
+Fastest end-to-end proof — deploy the bundled sample
+[apps/acm-models/facebook-opt-125m/10-facebook-opt-125m-cpu.yaml](../../apps/acm-models/facebook-opt-125m/10-facebook-opt-125m-cpu.yaml)
+through the console, or into a labelled namespace on this inference site.
+
+For your own project namespace:
+
+```bash
+oc create namespace <project>
+oc label namespace <project> grid.opendatahub.io/allowed=true
+```
+
+Then commit/apply a minimal `LLMInferenceService` (CPU preset
+`v3-6-0-kserve-config-llm-template-cpu`, a chat template, and a
+`max_new_tokens` cap) exactly as in
+[AI project onboarding](ai-project-onboarding/README.md). The grid operator
+derives the gateway dial from the published InferenceProvider — nothing else per
+model.
+
+### 5.6 Verify inference-1 and the first end-to-end
+
+- On the hub: its Applications Synced and Healthy, Policies Compliant, this
+  member's `GridNetwork` **Active** with the grid ID.
+- On the inference site: every model's provider is Available with metrics, and
+  the dial file lists it on the serving gateway at 443:
+
+  ```bash
+  oc get inferenceproviders   # Available, MetricsAvailable=True
+  oc -n redhat-ai-grid get configmap grid-serving-grid-grid-gateway \
+    -o jsonpath='{.data.dial\.json}'
+  ```
+
+- **Model namespace:** `oc -n <project> get networkpolicy` includes
+  `grid-gateway-backend`, `llminference-engine-serving`,
+  `llminference-scheduler-serving` and `rhoai-collector-metrics`; the model's
+  HTTPRoute reports Accepted on `openshift-ai-inference`.
+- **End to end** (now that ingress + one inference exist), as a tenant user
+  through the ingress consumer gateway: the
+  [MaaS smoke test](../maas-oidc-smoke/README.md) gets a chat completion — a 200
+  with the `x-grid-backend` header naming the inference provider. (Leave the live
+  MaaS OIDC smoke test to an authorized operator.)
+
+## 6. Spoke 3 — inference-2
+
+Identical to [§5](#5-spoke-2--inference-1). Provision a third cluster, then
+repeat §5.2–§5.6 with:
+
+```bash
+export SPOKE_CONTEXT='<inference-2-context>'
+export CLUSTER_NAME='inference-2'
+```
+
+Nothing differs between inference sites — same role, same model, same
+verification. After it joins, the ingress consumer gateway routes across **both**
+inference providers (the dial file and `x-grid-backend` header will name whichever
+one served a given request).
+
+## 7. Day-2 notes
+
+- **Back up the grid ID and CA together.** The grid ID lives in the hub's
+  `grid-bootstrap-state` ConfigMap; under Local membership it only gates
+  readiness. The CA is a cert-manager Certificate (mode `Generate`).
+- **Changing a role** is a live label change and converges in about a minute.
+- **Removing a site** (drop `ai-grid/enabled`) withdraws grid membership. RHOAI,
+  the gateways and the catalog's models **stay, unmanaged**
+  (`preserveResourcesOnDeletion`). The site's maas-db **replica** and the
+  catalog's MaaS objects/subscriptions there are **deleted** — they hold or grant
+  tenants' access. Rotate the shared MaaS credentials after removing a site, and
+  clean up the delivered Secrets (`maas-db-config`, `maas-db-app`,
+  `maas-db-replication`).
+- The maas-db **primary** on the hub carries `Delete=false`, so a role or label
+  change on the hub never deletes tenants' keys.
+
+## 8. Local validation of this repo (no cluster contact)
+
+Before relying on the guide, confirm the repo renders and the referenced scripts
+parse:
+
+```bash
+scripts/set-tenant-repo.sh --check
+scripts/check-gitops-health-checks.sh
+bash -n bootstrap.sh docs/acm/cluster-onboarding/import-managed-cluster.sh scripts/set-tenant-repo.sh
+helm lint cluster-config/chart -f cluster-config/values.yaml -f cluster-config/cluster-admins.yaml
+python3 tests/import-managed-cluster-test.py
+```
