@@ -188,6 +188,9 @@ Two ordering facts worth knowing:
 
 ## 3. Hub
 
+> For a concise, as-run checklist with the expected end state, see
+> [hub-runbook.md](hub-runbook.md).
+
 ### 3.1 Provision the hub cluster
 
 Install with `openshift-install create cluster` (IPI) on AWS in its own base
