@@ -59,7 +59,15 @@ spokes. Argo CD on the hub reconciles this fork; two labels on a `ManagedCluster
    `import-managed-cluster.sh` used `grep -Fxq` under `set -o pipefail`, which
    SIGPIPE'd `kubectl` with a long kubeconfig and gave a false "context not found";
    fixed to `grep -Fx … >/dev/null`.
-7. **Topology facts:** ODF here is **MCG-only** (no Ceph, no extra data disks); a
+7. **Spoke import can deadlock on namespace GC.** `import-managed-cluster.sh` may
+   fail with `cluster namespace "<name>" is terminating` — ACM's
+   `managedcluster-import-controller` GCs the just-created cluster namespace during
+   the orphan window before the ManagedCluster exists (any name; MCE stays healthy).
+   Fix: create the `ManagedCluster` first (`hubAcceptsClient: true`, no namespace),
+   confirm the namespace stays Active, then rerun the import. See §4.2
+   troubleshooting. The ACM cluster name is arbitrary, so a wedged name can be
+   swapped for a fresh one.
+8. **Topology facts:** ODF here is **MCG-only** (no Ceph, no extra data disks); a
    **dedicated hub has no GridNetwork CRD** (GridNetworks live on sites);
    `SITES=0` on an ingress-only `GridNetwork` is expected until an inference peer
    with models joins; MetalLB is skipped on AWS (cloud LBs).

@@ -577,6 +577,32 @@ kubectl --context "$HUB_CONTEXT" -n "$CLUSTER_NAME" get managedclusteraddon sear
 > membership label. Confirm it's picked up:
 > `oc --context "$HUB_CONTEXT" -n openshift-gitops get placementdecision argo-registration-decision-1 -o jsonpath='{.status.decisions[*].clusterName}'` lists it.
 
+> **Troubleshooting — "cluster namespace … is terminating" on accept.** If the
+> import fails with `admission webhook … "<name>" is forbidden: cluster namespace
+> "<name>" is terminating`, ACM's `managedcluster-import-controller` is
+> garbage-collecting the just-created cluster namespace during the brief orphan
+> window before the ManagedCluster exists. It hits **any** name (not just one), and
+> MCE is still healthy — it's a race, not a broken hub. Break the deadlock by
+> creating the `ManagedCluster` **first** (with no namespace present the accept
+> webhook allows it, and ACM then creates and owns the namespace, so there's no
+> orphan to GC), then rerun the import to install the klusterlet:
+>
+> ```bash
+> oc --context "$HUB_CONTEXT" get ns "$CLUSTER_NAME"        # wait until NotFound (leftover cleared)
+> oc --context "$HUB_CONTEXT" apply -f - <<EOF
+> apiVersion: cluster.open-cluster-management.io/v1
+> kind: ManagedCluster
+> metadata: { name: $CLUSTER_NAME }
+> spec: { hubAcceptsClient: true }
+> EOF
+> oc --context "$HUB_CONTEXT" get ns "$CLUSTER_NAME"        # should be Active and STAY (no deletionTimestamp)
+> docs/acm/cluster-onboarding/import-managed-cluster.sh \
+>   --hub-context "$HUB_CONTEXT" --spoke-context "$SPOKE_CONTEXT" --cluster-name "$CLUSTER_NAME" --yes
+> ```
+>
+> The ACM cluster name (`CLUSTER_NAME`) is arbitrary — it need not match the
+> cluster's DNS domain, so if one name is wedged you can import under a fresh one.
+
 ### 4.3 Label the spoke's Submariner gateways
 
 On **self-managed IPI the Submariner add-on auto-labels** the gateway nodes (it
@@ -744,6 +770,11 @@ docs/acm/cluster-onboarding/import-managed-cluster.sh \
 kubectl --context "$HUB_CONTEXT" -n "$CLUSTER_NAME" get managedclusteraddon search-collector
 ```
 
+If the import is denied with *cluster namespace … is terminating*, see the
+troubleshooting note in [§4.2](#42-import-the-spoke-into-acm) — create the
+`ManagedCluster` first, then rerun the import. (The ACM name is arbitrary; this is
+why `inference-1` may not match a cluster whose DNS domain is, say, `if1-spoke`.)
+
 ### 5.3 Label the spoke's Submariner gateways
 
 ```bash
@@ -751,6 +782,17 @@ oc --context "$SPOKE_CONTEXT" label node <worker-1> <worker-2> submariner.io/gat
 ```
 
 ### 5.4 Set the role to inference
+
+> **First, if you installed cert-manager on this spoke yourself** (e.g. for Let's
+> Encrypt certs before onboarding), label it `ai-grid/platform-cert-manager=true`
+> **before** the role — otherwise the `rhoai` chart installs its own cert-manager
+> in the same namespace and collides with yours (OLM `TooManyOperatorGroups`).
+>
+> ```bash
+> oc label managedcluster inference-1 ai-grid/platform-cert-manager=true
+> ```
+
+Then set the role:
 
 ```bash
 oc label managedcluster inference-1 ai-grid/enabled=true ai-grid/role=inference
