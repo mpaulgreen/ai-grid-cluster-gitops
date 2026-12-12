@@ -779,6 +779,20 @@ Fastest end-to-end proof — deploy the bundled sample
 [apps/acm-models/facebook-opt-125m/10-facebook-opt-125m-cpu.yaml](../../apps/acm-models/facebook-opt-125m/10-facebook-opt-125m-cpu.yaml)
 through the console, or into a labelled namespace on this inference site.
 
+> **Stage-free option — public simulator.** The bundled sample pulls its vLLM
+> runtime via the `rhaii` mirror, so it needs `RHOAI_STAGE_PULL_SECRET`. To prove
+> the grid **without** a stage credential, serve the model with the **public**
+> `ghcr.io/llm-d/llm-d-inference-sim` image instead:
+> [docs/acm/examples/facebook-opt-125m-sim.yaml](examples/facebook-opt-125m-sim.yaml).
+> It drops the `baseRefs` preset and names the public image directly, keeping the
+> grid wiring (`openshift-ai-inference` gateway, `model.name`). Trade-off: the
+> simulator returns **random** output (`--mode random`) — it exercises the full
+> grid path (routing, mTLS, `x-grid-backend`, MaaS auth/metering, the smoke test)
+> but is not real inference. On the first inference site, confirm the model pod
+> runs on `ghcr.io/llm-d/...` with no `rhaii` image and `oc get inferenceproviders`
+> reports it Available; if the grid's dial needs the inference scheduler, add a
+> `router.scheduler` block and re-check that its image is not `rhaii`.
+
 For your own project namespace:
 
 ```bash

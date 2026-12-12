@@ -1,0 +1,70 @@
+# Stage-free grid model: serves facebook/opt-125m via the PUBLIC llm-d simulator
+# (ghcr.io/llm-d/llm-d-inference-sim) instead of the rhaii vLLM runtime, so no
+# RHOAI_STAGE_PULL_SECRET is needed. The sim returns random output (--mode random):
+# it proves the grid path end to end (routing, mTLS, x-grid-backend, MaaS
+# auth/metering), not real inference.
+#
+# Apply on an INFERENCE site, to a namespace labelled grid.opendatahub.io/allowed=true
+# (ai-grid-internal-models is pre-created and pre-labelled there):
+#   oc apply -f docs/acm/examples/facebook-opt-125m-sim.yaml
+#
+# Validate on the first inference site: the model pod runs on ghcr.io/llm-d/... with
+# NO rhaii image on any container, and `oc get inferenceproviders` reports it
+# Available. If the grid's dial needs the inference scheduler, add a router.scheduler
+# block and re-check that its image is not a rhaii one.
+apiVersion: serving.kserve.io/v1alpha2
+kind: LLMInferenceService
+metadata:
+  name: facebook-opt-125m-sim
+  namespace: ai-grid-internal-models
+spec:
+  model:
+    name: facebook-opt-125m          # the name clients/MaaS send; match any ExternalModel/subscription target
+    uri: hf://sshleifer/tiny-gpt2    # throwaway; the sim ignores weights in --mode random
+  storageInitializer:
+    enabled: false
+  replicas: 1
+  router:
+    route: {}
+    gateway:
+      refs:
+        - name: openshift-ai-inference   # the GRID inference gateway (NOT the old maas-default-gateway)
+          namespace: openshift-ingress
+  template:
+    containers:
+      - name: main
+        image: ghcr.io/llm-d/llm-d-inference-sim:v0.7.1   # PUBLIC — no stage secret
+        imagePullPolicy: IfNotPresent
+        command: ["/app/llm-d-inference-sim"]
+        args:
+          - --port
+          - "8000"
+          - --model
+          - facebook/opt-125m
+          - --mode
+          - random
+          - --ssl-certfile
+          - /var/run/kserve/tls/tls.crt   # KServe mounts the serving cert here (grid uses the same path)
+          - --ssl-keyfile
+          - /var/run/kserve/tls/tls.key
+        ports:
+          - containerPort: 8000
+            name: https
+            protocol: TCP
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: https
+            scheme: HTTPS
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: https
+            scheme: HTTPS
+        resources:
+          requests:
+            cpu: 100m
+            memory: 256Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
