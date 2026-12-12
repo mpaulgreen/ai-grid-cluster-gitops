@@ -51,8 +51,8 @@ spec:
     spec:
       project: default
       source:
-        repoURL: https://github.com/ai-grid-cloud/ai-grid-cluster-gitops.git
-        targetRevision: HEAD
+        repoURL: https://github.com/mpaulgreen/ai-grid-cluster-gitops.git
+        targetRevision: setup
         path: '{{ if eq (index .metadata.labels "local-cluster") "true" }}apps/maas-db/primary{{ else }}apps/maas-db/read-clusters{{ end }}'
       destination:
         server: '{{ if eq (index .metadata.labels "local-cluster") "true" }}https://kubernetes.default.svc{{ else }}{{ .server }}{{ end }}'

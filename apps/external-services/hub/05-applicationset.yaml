@@ -55,8 +55,8 @@ spec:
     spec:
       project: default
       source:
-        repoURL: https://github.com/ai-grid-cloud/ai-grid-cluster-gitops.git
-        targetRevision: HEAD
+        repoURL: https://github.com/mpaulgreen/ai-grid-cluster-gitops.git
+        targetRevision: setup
         path: '{{ .path }}'
       destination:
         server: '{{ .server }}'

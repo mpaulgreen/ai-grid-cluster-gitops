@@ -2,15 +2,4 @@
 # Audit this list in your fork before bootstrap or enabling cluster-config.
 # Every listed username receives OpenShift cluster-admin and Argo CD admin on the hub.
 # Keep only intended admins, or set cluster_admins: [] for an empty Git-managed group.
-cluster_admins:
-  - khowell
-  - aballant
-  - lphiri
-  - pdipilat
-  - juntwang
-  - chambrid
-  - sbatsche
-  - rjjohnso
-  - cchase
-  - kverlaen
-  - ckyrillo
+cluster_admins: []

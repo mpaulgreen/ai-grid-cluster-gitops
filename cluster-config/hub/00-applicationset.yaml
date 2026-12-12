@@ -21,8 +21,8 @@ spec:
     spec:
       project: default
       sources:
-        - repoURL: https://github.com/ai-grid-cloud/ai-grid-cluster-gitops.git
-          targetRevision: HEAD
+        - repoURL: https://github.com/mpaulgreen/ai-grid-cluster-gitops.git
+          targetRevision: setup
           path: cluster-config/chart
           helm:
             releaseName: cluster-admins
@@ -34,8 +34,8 @@ spec:
             parameters:
               - name: hubResources.enabled
                 value: '{{ eq (index .metadata.labels "local-cluster") "true" | toString }}'
-        - repoURL: https://github.com/ai-grid-cloud/ai-grid-cluster-gitops.git
-          targetRevision: HEAD
+        - repoURL: https://github.com/mpaulgreen/ai-grid-cluster-gitops.git
+          targetRevision: setup
           ref: values
       destination:
         server: '{{ if eq (index .metadata.labels "local-cluster") "true" }}https://kubernetes.default.svc{{ else }}{{ .server }}{{ end }}'
