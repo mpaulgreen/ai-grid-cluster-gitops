@@ -560,16 +560,35 @@ The spoke joins the `global` ClusterSet;
 [apps/acm-models/hub/gitops-cluster.yaml](../../apps/acm-models/hub/gitops-cluster.yaml)
 registers it with Argo CD, and the hub's `search-collector` Policy
 ([apps/acm/manifests/search](../../apps/acm/manifests/search)) adds the Search
-collector within a minute. Verify on the hub:
+collector within a minute. Importing also kicks off the **per-cluster fan-out
+immediately** (before any role label): `rhoai-prerequisites` delivers the pull
+Secret and the image mirror — which **reboots the spoke's nodes once** — plus
+Submariner and the Search collector. Verify on the hub:
 
 ```bash
 kubectl --context "$HUB_CONTEXT" get managedclusters
 kubectl --context "$HUB_CONTEXT" -n "$CLUSTER_NAME" get managedclusteraddon search-collector
 ```
 
+> The cluster should show **`JOINED=True AVAILABLE=True`**. Its ManagedCluster
+> carries `clusterset=default` — **that is expected and fine**: ACM's `global`
+> ClusterSet is a special all-clusters set (empty LabelSelector), so the cluster
+> is in `global` (which the AI Grid selects) regardless of the `default`
+> membership label. Confirm it's picked up:
+> `oc --context "$HUB_CONTEXT" -n openshift-gitops get placementdecision argo-registration-decision-1 -o jsonpath='{.status.decisions[*].clusterName}'` lists it.
+
 ### 4.3 Label the spoke's Submariner gateways
 
-The add-on cannot label nodes itself. Label two workers on this spoke:
+On **self-managed IPI the Submariner add-on auto-labels** the gateway nodes (it
+has the cluster's cloud credentials), just like the hub — so this is usually
+already done. Verify:
+
+```bash
+oc --context "$SPOKE_CONTEXT" get nodes -l submariner.io/gateway=true
+```
+
+Only if that returns nothing (bare metal, or no cloud creds) label two workers by
+hand:
 
 ```bash
 oc --context "$SPOKE_CONTEXT" label node <worker-1> <worker-2> submariner.io/gateway=true
@@ -623,18 +642,73 @@ Two optional labels, both usually unnecessary on AWS:
 
 ### 4.5 Verify the ingress site
 
-- On the **hub** (these Applications live in the hub's Argo CD, not on the spoke),
-  its Applications are Synced and Healthy — note the fully-qualified name and the
-  hub context:
+**A) Argo CD apps (on the hub).** The role fan-out generates these seven
+Applications (names carry the cluster name); at steady state all are
+**Synced/Healthy**:
 
-  ```bash
-  oc --context "$HUB_CONTEXT" -n openshift-gitops get applications.argoproj.io | grep ingress-1
-  ```
+```bash
+oc --context "$HUB_CONTEXT" -n openshift-gitops get applications.argoproj.io | grep ingress-1
+```
 
-- On the site: RHOAI is up, the MaaS portal Route exists, the maas-db replica
-  pod is Running, and the tenant Policy reports Compliant on the hub.
-- Its `GridNetwork` is **Active** with the grid ID (`oc get gridnetwork` on the
-  site).
+| App | End state |
+|---|---|
+| `rhoai-<cluster>` | Synced/Healthy — RHOAI, ingress role |
+| `maas-db-<cluster>` | Synced/Healthy — the read replica |
+| `acm-submariner-<cluster>` | Synced/Healthy |
+| `cluster-config-<cluster>` | Synced/Healthy |
+| `acm-models-maas-<cluster>` | Synced/Healthy — MaaS objects |
+| `acm-models-catalog-ingress-<cluster>` | Synced/Healthy — from the catalog fork |
+| `acm-models-catalog-subscriptions-<cluster>` | Synced/Healthy — from the catalog fork |
+
+> **While converging** (normal, ~15–20 min): `maas-db` shows `Progressing` while
+> the replica runs `pg_basebackup`; `acm-models-*` show `Missing` until the
+> RHOAI/MaaS CRDs exist. Query from the **hub** with the fully-qualified
+> `applications.argoproj.io` (a bare `applications` hits the ACM CRD, and a spoke
+> has no Argo CD at all).
+
+**B) maas-db read replica.** It bootstraps from the hub **primary** via
+`pg_basebackup` **over Submariner**, so the tunnel must be up (D) and the pod
+must run the **same Postgres major version as the primary**:
+
+```bash
+oc --context "$SPOKE_CONTEXT" get cluster.postgresql.cnpg.io maas-read -n maas-db   # "Cluster in healthy state"
+oc --context "$SPOKE_CONTEXT" get pod maas-read-1 -n maas-db                        # 1/1 Running
+```
+
+> **Known issue — Postgres version skew.** If `maas-read-1` CrashLoops with
+> `FATAL: database files are incompatible with server`, the CNPG image drifted
+> across a major version (e.g. primary `18.x`, replica `19.x`) because the chart
+> left `imageName` unset and CNPG's default rolled forward between the primary's
+> and replica's creation. The repo now **pins** `imageName` in
+> [apps/maas-db/primary/10-primary.yaml](../../apps/maas-db/primary/10-primary.yaml)
+> and [apps/maas-db/read-clusters/10-read-replica.yaml](../../apps/maas-db/read-clusters/10-read-replica.yaml).
+> Fix: pin both to the primary's version (`oc get pods -n maas-db` on the hub shows
+> it), push, then `oc --context "$SPOKE_CONTEXT" delete cluster.postgresql.cnpg.io
+> maas-read -n maas-db` so Argo recreates it on the matching version.
+
+**C) GridNetwork** (on the spoke) — `Active` with the grid ID:
+
+```bash
+oc --context "$SPOKE_CONTEXT" get gridnetwork -A
+```
+
+> `SITES=0` is **expected on an ingress-only site** — it counts inference peers,
+> which appear once an inference site with models joins (§5).
+
+**D) Submariner tunnel** — after the spoke joins, the hub↔spoke tunnel
+establishes and the **hub's** Submariner flips from `Degraded` (no peer) to
+Healthy:
+
+```bash
+oc --context "$HUB_CONTEXT" -n "$CLUSTER_NAME" get managedclusteraddon submariner \
+  -o jsonpath='{range .status.conditions[?(@.type=="SubmarinerConnectionDegraded")]}{.status} {.reason}{"\n"}{end}'   # False ConnectionsEstablished
+```
+
+**E) Tenant Policy** — `rhoai-ingress-clusters` and `ai-grid-ready` **Compliant**:
+
+```bash
+oc --context "$HUB_CONTEXT" get policy -n "$CLUSTER_NAME" | grep -E 'ingress-clusters|ai-grid-ready'
+```
 
 ## 5. Spoke 2 — inference-1
 
