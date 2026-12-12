@@ -336,8 +336,14 @@ ACM installation continues asynchronously after bootstrap. Check:
   `dedicated-hub-root` Application itself.
 
   ```bash
-  oc -n openshift-gitops get applications
+  oc -n openshift-gitops get applications.argoproj.io
   ```
+
+  > Use the fully-qualified `applications.argoproj.io`. Once ACM is installed it
+  > registers an `applications.app.k8s.io` CRD that shadows the short name, so a
+  > bare `oc get applications` returns "No resources found" — or, run against a
+  > cluster with no Argo CD (a spoke), "the server doesn't have a resource type".
+  > Argo CD runs only on the hub, so always query these from the hub context.
 
 - `MultiClusterHub` **Running**; `local-cluster` joined and available. **Do not**
   label `local-cluster` with `ai-grid/enabled`.
@@ -617,10 +623,12 @@ Two optional labels, both usually unnecessary on AWS:
 
 ### 4.5 Verify the ingress site
 
-- On the hub, its Applications are Synced and Healthy:
+- On the **hub** (these Applications live in the hub's Argo CD, not on the spoke),
+  its Applications are Synced and Healthy — note the fully-qualified name and the
+  hub context:
 
   ```bash
-  oc -n openshift-gitops get applications | grep ingress-1
+  oc --context "$HUB_CONTEXT" -n openshift-gitops get applications.argoproj.io | grep ingress-1
   ```
 
 - On the site: RHOAI is up, the MaaS portal Route exists, the maas-db replica
