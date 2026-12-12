@@ -381,70 +381,132 @@ oc label node <hub-worker-1> <hub-worker-2> submariner.io/gateway=true
 
 ### 3.5 Create the provider console secrets
 
-The `console` app's pod does not start until three Secrets exist, and no one can
-sign in until its OAuthClient exists. None of them is in Git; create them once.
+The provider console is the admin UI for the grid (list ManagedClusters, **Add to
+AI Grid**, manage organizations, deploy models). Argo CD installs its namespace,
+Route and Deployment, but the **pod does not start until three Secrets exist**,
+and **no one can sign in until its OAuthClient exists** — and none of those live
+in Git. You create them once, with [apps/console/create-secrets.sh](../../apps/console/create-secrets.sh).
 (The console's **Clusters page** stays empty until you import spokes in §4–§6 —
 that is expected.)
 
-> **Fork precondition (catalog repo).** The console backend commits to
-> `ai-grid-shared-catalog`, which `set-tenant-repo.sh` did **not** repoint — it
-> still points at `ai-grid-cloud`, where you have no write access. Before this
-> step, **fork `ai-grid-shared-catalog`** and change these references to your
-> catalog fork, then commit and push them with your other fork changes on your
-> deployment branch:
->
-> - [apps/console/application.yaml](../../apps/console/application.yaml) →
->   `backend.git.url` (the `ai-grid-shared-catalog` URL; leave the
->   `ai-grid-provider-console.git` source above it at upstream).
-> - [apps/acm-models/hub/catalog-03-appprojects.yaml](../../apps/acm-models/hub/catalog-03-appprojects.yaml)
->   and
->   [catalog-04-applicationsets.yaml](../../apps/acm-models/hub/catalog-04-applicationsets.yaml)
->   → every `ai-grid-shared-catalog` `repoURL`.
->
-> Skip this whole step if you deploy models only with the direct
+> **Optional.** Skip this entire step if you deploy models only with the direct
 > `LLMInferenceService` path ([§5.5](#55-deploy-the-cpu-sample-model)) — it needs
-> no catalog and no console.
+> no catalog and no console. The `console` app will stay
+> `Degraded`, which is harmless (see
+> [known-benign states](#known-benign-states-on-a-converged-dedicated-hub)).
 
-1. Someone with write access to **your catalog fork** (`backend.git.url` in
-   [apps/console/application.yaml](../../apps/console/application.yaml), the same
-   URL as `apps/acm-models/hub/catalog-*`) creates a **fine-grained GitHub
-   personal access token**: resource owner your fork's owner/organization,
-   repository access only that catalog fork, repository permission
-   `Contents: Read and write`, nothing else. Save it to a file outside any git
-   checkout, `chmod 600`. Anyone holding it can change models and subscriptions
-   on every cluster — never give it access to this repo.
-2. Wait until Argo CD has created the console Route:
+Run these on the hub (logged in as a cluster-admin), from a checkout of this repo,
+with `gh` authenticated as your GitHub user. Steps 1–3 are the **fork
+precondition**: the console backend commits to `ai-grid-shared-catalog`, which
+`set-tenant-repo.sh` did **not** repoint (it is a different repo you have no write
+access to), so you fork it and point the manifests at your fork.
 
-   ```bash
-   oc -n ai-grid-provider-console get route ai-grid-provider-console
-   ```
-
-3. As a hub cluster-admin, from a checkout of this repo, run the script. On
-   self-managed OpenShift the hub's ingress certificate is usually **not** signed
-   by a public CA, so also point `CURL_CA_BUNDLE` at the ingress CA and send the
-   backend to Keycloak in-cluster:
-
-   ```bash
-   AI_GRID_GIT_TOKEN_FILE=/path/to/token-file \
-   CURL_CA_BUNDLE=/path/to/ingress-ca.crt \
-   KEYCLOAK_BACKEND_URL=http://keycloak.maas-db.svc:8080 \
-   apps/console/create-secrets.sh
-   ```
-
-   (If the hub's ingress uses a publicly trusted certificate, omit the last two.)
-   The script creates the OAuthClient and its proxy Secret, the backend's
-   Keycloak user in realm `saas`, and `ai-grid-backend-git` from the token file,
-   then restarts the console. It is safe to rerun and prints no secret value.
-   `HUB_CONTEXT` picks a kubeconfig context other than the current one.
-
-4. Open the Route's URL and sign in with an OpenShift login.
-
-Verify: the console pod is Ready (the Clusters and Organizations pages populate
-as spokes join and organizations are created):
+**1. Fork the catalog repo.** It keeps the default branch `main`:
 
 ```bash
-oc -n ai-grid-provider-console get pods
+gh repo fork ai-grid-cloud/ai-grid-shared-catalog --clone=false
+gh repo view <you>/ai-grid-shared-catalog --json nameWithOwner,isFork -q '.nameWithOwner + " isFork=" + (.isFork|tostring)'
 ```
+
+**2. Repoint the catalog references** to your fork. This rewrites only the
+`ai-grid-shared-catalog` URLs — in `backend.git.url`
+([apps/console/application.yaml](../../apps/console/application.yaml)) and every
+`repoURL` in
+[apps/acm-models/hub/catalog-03-appprojects.yaml](../../apps/acm-models/hub/catalog-03-appprojects.yaml)
+and
+[catalog-04-applicationsets.yaml](../../apps/acm-models/hub/catalog-04-applicationsets.yaml)
+— and **leaves `ai-grid-provider-console.git`** (the chart source) at upstream:
+
+```bash
+for f in apps/console/application.yaml \
+         apps/acm-models/hub/catalog-03-appprojects.yaml \
+         apps/acm-models/hub/catalog-04-applicationsets.yaml; do
+  sed -i '' 's|ai-grid-cloud/ai-grid-shared-catalog|<you>/ai-grid-shared-catalog|g' "$f"
+done
+# verify: no upstream catalog refs remain, provider-console untouched
+grep -rn 'ai-grid-cloud/ai-grid-shared-catalog' apps/ || echo "none ✓"
+grep -n 'ai-grid-provider-console' apps/console/application.yaml
+```
+
+(On GNU `sed` drop the `''` after `-i`.)
+
+**3. Commit and push to your fork** on your deployment branch, so Argo reconciles
+the new catalog URL:
+
+```bash
+git commit -am "chore(console): point catalog refs at fork"
+git push origin <your-branch>
+```
+
+**4. Create a fine-grained GitHub token** scoped to your catalog fork, at
+<https://github.com/settings/personal-access-tokens/new>:
+
+- **Resource owner:** your account/org.
+- **Expiration:** set one (e.g. 90 days) — GitHub recommends it; this token can
+  change models/subscriptions on every cluster.
+- **Repository access → Only select repositories →** your `ai-grid-shared-catalog`
+  fork (nothing else).
+- **Permissions → Repository → Contents: Read and write.** Leave everything else
+  "No access". `Metadata: Read-only` is **auto-added and required** — that is
+  normal, not an extra grant.
+
+Click **Generate token** and copy it.
+
+**5. Save the token to a file** outside the git checkout, readable only by you
+(never commit it; anyone holding it can change models on every cluster):
+
+```bash
+umask 077; cat > ~/ai-grid-catalog-token   # paste the token, Enter, then Ctrl-D
+chmod 600 ~/ai-grid-catalog-token
+```
+
+**6. Wait until Argo CD has created the console Route:**
+
+```bash
+oc -n ai-grid-provider-console get route ai-grid-provider-console
+```
+
+**7. Run the secret-creation script.** It reads the token from the file (prints no
+secret value), creates the OAuthClient + proxy Secret, the backend's Keycloak user
+in realm `saas`, and `ai-grid-backend-git`, then restarts the console. It is safe
+to rerun. `HUB_CONTEXT` picks a non-current kubeconfig context.
+
+```bash
+AI_GRID_GIT_TOKEN_FILE=~/ai-grid-catalog-token apps/console/create-secrets.sh
+```
+
+On self-managed OpenShift whose ingress is **not** publicly trusted, the backend
+can't verify Keycloak's Route through the system store, so also set:
+
+```bash
+AI_GRID_GIT_TOKEN_FILE=~/ai-grid-catalog-token \
+CURL_CA_BUNDLE=/path/to/ingress-ca.crt \
+KEYCLOAK_BACKEND_URL=http://keycloak.maas-db.svc:8080 \
+apps/console/create-secrets.sh
+```
+
+If the hub ingress uses a **publicly trusted** certificate (e.g. the Let's Encrypt
+setup in [the certificate guide](../../gori_deliverables/oauth_poc/CERTIFICATE.md)
+if you applied one), omit `CURL_CA_BUNDLE` and `KEYCLOAK_BACKEND_URL` — the first
+form is enough.
+
+**8. Verify and sign in.** The pod should roll out to `3/3` and the `console` app
+go `Healthy` (it stays `OutOfSync` because the Secrets are created out-of-band —
+cosmetic):
+
+```bash
+oc -n ai-grid-provider-console rollout status deployment/ai-grid-provider-console
+oc -n ai-grid-provider-console get pods
+oc -n openshift-gitops get applications.argoproj.io console
+```
+
+Open the Route's URL and sign in with an OpenShift login that may patch
+ManagedClusters (e.g. a cluster-admin). The Clusters and Organizations pages fill
+in as spokes join and organizations are created.
+
+The local token file is only needed to **rerun** this script (e.g. token
+rotation); the cluster keeps its own copy in `ai-grid-backend-git`, so you may
+delete it afterward.
 
 ## 4. Spoke 1 — ingress
 
