@@ -51,7 +51,7 @@ spec:
             # ai-grid-backend-git, never in git; keep it scoped to this
             # repository alone.
             git:
-              url: https://github.com/ai-grid-cloud/ai-grid-shared-catalog.git
+              url: https://github.com/mpaulgreen/ai-grid-shared-catalog.git
               branch: main
               # Where the backend writes models. The catalog's delivery, its
               # AppProject and its status Policy all assume this namespace,

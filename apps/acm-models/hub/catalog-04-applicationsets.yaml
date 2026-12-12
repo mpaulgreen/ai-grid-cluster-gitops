@@ -1,5 +1,5 @@
 # The catalog: models and subscriptions the provider console commits to
-# ai-grid-cloud/ai-grid-shared-catalog. Models go to inference and combined spokes
+# mpaulgreen/ai-grid-shared-catalog. Models go to inference and combined spokes
 # (Placement ai-grid-inference), MaaS objects to ingress and combined spokes
 # (ai-grid-ingress); both Placements are apps/ai-grid-spokes'.
 #
@@ -42,7 +42,7 @@ spec:
                         apps.open-cluster-management.io/acm-cluster: "true"
                         name: '{{ .clusterName }}'
           - git:
-              repoURL: https://github.com/ai-grid-cloud/ai-grid-shared-catalog.git
+              repoURL: https://github.com/mpaulgreen/ai-grid-shared-catalog.git
               revision: main
               directories:
                 - path: 'catalog/clusters/{{.name}}'
@@ -53,7 +53,7 @@ spec:
     spec:
       project: acm-models-catalog-models
       source:
-        repoURL: https://github.com/ai-grid-cloud/ai-grid-shared-catalog.git
+        repoURL: https://github.com/mpaulgreen/ai-grid-shared-catalog.git
         targetRevision: main
         path: '{{.path.path}}'
         kustomize: {}
@@ -115,7 +115,7 @@ spec:
                         apps.open-cluster-management.io/acm-cluster: "true"
                         name: '{{ .clusterName }}'
           - git:
-              repoURL: https://github.com/ai-grid-cloud/ai-grid-shared-catalog.git
+              repoURL: https://github.com/mpaulgreen/ai-grid-shared-catalog.git
               revision: main
               directories:
                 - path: 'catalog/ingress'
@@ -130,7 +130,7 @@ spec:
     spec:
       project: acm-models-catalog-maas
       source:
-        repoURL: https://github.com/ai-grid-cloud/ai-grid-shared-catalog.git
+        repoURL: https://github.com/mpaulgreen/ai-grid-shared-catalog.git
         targetRevision: main
         path: '{{.path.path}}'
         kustomize: {}
@@ -191,7 +191,7 @@ spec:
                         apps.open-cluster-management.io/acm-cluster: "true"
                         name: '{{ .clusterName }}'
           - git:
-              repoURL: https://github.com/ai-grid-cloud/ai-grid-shared-catalog.git
+              repoURL: https://github.com/mpaulgreen/ai-grid-shared-catalog.git
               revision: main
               directories:
                 - path: 'catalog/subscriptions'
@@ -206,7 +206,7 @@ spec:
     spec:
       project: acm-models-catalog-maas
       source:
-        repoURL: https://github.com/ai-grid-cloud/ai-grid-shared-catalog.git
+        repoURL: https://github.com/mpaulgreen/ai-grid-shared-catalog.git
         targetRevision: main
         path: '{{.path.path}}'
         directory:
