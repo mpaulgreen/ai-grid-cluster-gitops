@@ -1,0 +1,79 @@
+# CLAUDE.md
+
+Context for Claude Code when **operating/deploying this fork** of the AI Grid
+GitOps tenant. For repo and contributor conventions (project layout, GitOps
+principles, build/validate commands, commit style, security) see
+[AGENTS.md](AGENTS.md) — this file is the operator companion, not a replacement.
+
+> Environment-specific state (cluster contexts, domains, grid IDs, progress) is
+> **not** in git — this fork is public and AGENTS.md forbids committing runtime
+> data. It lives in `CLAUDE.local.md` (git-ignored). Read that for "where are we".
+
+## What this is
+
+A fork used to deploy a RedHat AI Grid across self-managed OpenShift (IPI)
+clusters on AWS: one **dedicated ACM hub** plus **ingress** and **inference**
+spokes. Argo CD on the hub reconciles this fork; two labels on a `ManagedCluster`
+(`ai-grid/enabled=true` + `ai-grid/role`) drive each site's fan-out.
+
+## Deploying this fork
+
+- **Full guide:** [docs/acm/aws-4-cluster-install.md](docs/acm/aws-4-cluster-install.md)
+  (hub → ingress → inference, with end-state verification per phase).
+- **Concise command runbook:** [docs/acm/hub-runbook.md](docs/acm/hub-runbook.md).
+- **It's a fork:** Argo sources must point at it. Repoint with
+  `scripts/set-tenant-repo.sh <fork-url> <branch>`, then commit + push; verify with
+  `scripts/set-tenant-repo.sh --check`. Audit
+  `cluster-config/cluster-admins.yaml` (every entry gets cluster-admin) before
+  bootstrap.
+- **Bootstrap** a dedicated hub with `BOOTSTRAP_PROFILE=dedicated-hub ./bootstrap.sh`
+  (needs `RHOAI_QUAY_PULL_SECRET`).
+
+## Hard-won gotchas (don't rediscover these)
+
+1. **`oc get applications` is shadowed.** Once ACM installs, its
+   `applications.app.k8s.io` CRD shadows the short name — always query Argo apps as
+   `oc -n openshift-gitops get applications.argoproj.io`, and from the **hub**
+   context (Argo CD runs only on the hub; a bare name on a spoke errors).
+2. **maas-db Postgres image is pinned, keep it so.** CNPG's default image floats;
+   an unpinned primary vs a later-created replica drift across a PG **major**
+   version and the replica crashes with
+   `FATAL: database files are incompatible with server`.
+   `apps/maas-db/primary/10-primary.yaml` and
+   `apps/maas-db/read-clusters/10-read-replica.yaml` pin `imageName` — don't drop it.
+3. **Pre-installed cert-manager → label the spoke.** If you install cert-manager on
+   a spoke yourself (e.g. for Let's Encrypt before onboarding), set
+   `ai-grid/platform-cert-manager=true` **before** the role label, or the rhoai
+   chart installs a conflicting second copy (OLM `TooManyOperatorGroups`). Install
+   cert-manager via `apps/cert-manager/manifests` (matching operator names) so it's
+   adopted cleanly.
+4. **Submariner auto-labels gateways on self-managed IPI** (it has the cluster's
+   cloud creds) — verify with `oc get nodes -l submariner.io/gateway=true`; only
+   hand-label where it can't (bare metal / no creds).
+5. **`RHOAI_STAGE_PULL_SECRET` is only for the model serving runtime.** The hub and
+   ingress need only `RHOAI_QUAY_PULL_SECRET`; `rhaii`/`registry.stage.redhat.io` is
+   just the model's vLLM image. A **stage-free** path serves the model with the
+   public llm-d simulator: [docs/acm/examples/facebook-opt-125m-sim.yaml](docs/acm/examples/facebook-opt-125m-sim.yaml)
+   (random output — proves the grid path, not real inference).
+6. **Context-check scripts are many-contexts-safe now.** `check-hub-ready.sh` and
+   `import-managed-cluster.sh` used `grep -Fxq` under `set -o pipefail`, which
+   SIGPIPE'd `kubectl` with a long kubeconfig and gave a false "context not found";
+   fixed to `grep -Fx … >/dev/null`.
+7. **Topology facts:** ODF here is **MCG-only** (no Ceph, no extra data disks); a
+   **dedicated hub has no GridNetwork CRD** (GridNetworks live on sites);
+   `SITES=0` on an ingress-only `GridNetwork` is expected until an inference peer
+   with models joins; MetalLB is skipped on AWS (cloud LBs).
+
+## Validate before pushing (no cluster contact)
+
+```sh
+scripts/set-tenant-repo.sh --check
+bash -n bootstrap.sh docs/acm/cluster-onboarding/import-managed-cluster.sh \
+  docs/acm/cluster-onboarding/check-hub-ready.sh scripts/set-tenant-repo.sh
+helm lint cluster-config/chart -f cluster-config/values.yaml -f cluster-config/cluster-admins.yaml
+```
+
+## Commits
+
+Conventional Commit subjects (see AGENTS.md). **Never commit** runtime data,
+secrets, kubeconfigs, or cluster endpoints — this fork is public.
