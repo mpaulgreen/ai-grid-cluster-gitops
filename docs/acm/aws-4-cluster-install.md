@@ -350,6 +350,26 @@ Redis). Do **not** also label a site `ai-grid/external-services=true`; that is
 the alternative layout for holding the state on a site instead, and the two must
 not both be used.
 
+#### Known-benign states on a converged dedicated hub
+
+Once the fan-out settles, a few apps stay off `Synced/Healthy`. These are
+expected on a dedicated hub with no spokes yet — `Healthy` is the signal that
+matters, and the two `Degraded` entries are each "waiting on a step you have not
+done yet", not a fault:
+
+| App | State | Why — and is it a problem? |
+|---|---|---|
+| `acm-submariner-local-cluster` | Synced / Degraded | **Expected** — Submariner has no peer to connect to yet (`SubmarinerConnectionDegraded: There are no connections on gateways`). Clears when your first spoke joins. |
+| `console` | OutOfSync / Degraded | **Expected** — the pod won't start until the optional [§3.5](#35-create-the-provider-console-secrets) secrets (catalog fork + PAT). |
+| `keycloak` | OutOfSync / Healthy | **Cosmetic** — Argo sees minor field drift (a controller/webhook mutates a field back). Running fine. |
+| `limitador-redis` | OutOfSync / Healthy | **Cosmetic** — same kind of harmless drift. Running fine. |
+
+The grid-bootstrap CA Job's hook can also leave `grid-bootstrap` briefly
+`OutOfSync` while its hooks clean up; it reports `Healthy` and converges to
+`Synced` on its own once the membership resources (the `global`
+`ManagedClusterSetBinding` in `redhat-ai-grid`, the membership Policies) are
+applied.
+
 ### 3.4 Label the hub's Submariner gateways
 
 The hub is a Submariner member too — sites reach the maas-db primary and the
