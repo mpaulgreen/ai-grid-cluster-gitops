@@ -6,6 +6,9 @@ metadata:
   annotations:
     argocd.argoproj.io/sync-wave: "3"
 spec:
+  # Pin to the primary's major version: a streaming replica must match it, and
+  # CNPG's unpinned default drifts across majors between cluster creations.
+  imageName: ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie
   instances: 1
   bootstrap:
     pg_basebackup:

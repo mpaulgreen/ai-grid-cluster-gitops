@@ -9,6 +9,9 @@ metadata:
     # deleting the Application, or pruning, never deletes it.
     argocd.argoproj.io/sync-options: Delete=false
 spec:
+  # Pin the Postgres major version so replicas (which must match the primary) do
+  # not drift when CNPG's unpinned default rolls to a new major between creations.
+  imageName: ghcr.io/cloudnative-pg/postgresql:18.7-system-trixie
   instances: 3
   certificates:
     serverAltDNSNames:
