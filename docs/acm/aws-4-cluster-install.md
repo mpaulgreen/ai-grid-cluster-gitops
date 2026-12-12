@@ -156,7 +156,10 @@ This is the "will it actually work" checklist. The AI Grid relies on every item.
   are only for managed OpenShift (ROSA/OSD) or clusters that already run the
   platform cert-manager Operator.
 - On a self-managed cluster the `rhoai` chart installs its own cert-manager and
-  creates `openshift-operators-redhat` itself.
+  creates `openshift-operators-redhat` itself — **unless** the cluster already
+  runs cert-manager (e.g. you installed it for Let's Encrypt certs), in which case
+  label it `ai-grid/platform-cert-manager=true` before the role (see §4.4) so the
+  chart does not install a conflicting second copy.
 - Each cluster uses a **dedicated** topology (separate control-plane and worker
   machine pools). IPI taints the masters `node-role.kubernetes.io/master:NoSchedule`,
   so workloads schedule on the workers automatically. **Do not untaint the
@@ -568,7 +571,24 @@ oc --context "$SPOKE_CONTEXT" label node <worker-1> <worker-2> submariner.io/gat
 
 ### 4.4 Set the role to ingress
 
-No cluster-specific file goes into Git — the label drives the whole fan-out:
+No cluster-specific file goes into Git — the label drives the whole fan-out.
+
+> **First, if you installed cert-manager on this spoke yourself** (e.g. for Let's
+> Encrypt certs before onboarding), label it `ai-grid/platform-cert-manager=true`
+> **before** the role. Otherwise the `rhoai` chart installs its own cert-manager
+> (`dependencies.certManager.enabled: auto`) in the same `cert-manager-operator`
+> namespace — a second copy that collides with yours (OLM `TooManyOperatorGroups`).
+> The label makes the chart render **no** cert-manager and use the one already
+> there:
+>
+> ```bash
+> oc label managedcluster ingress-1 ai-grid/platform-cert-manager=true
+> ```
+>
+> Skip this on a spoke where you did **not** pre-install cert-manager — the chart
+> installs it (see the §1 self-managed IPI note).
+
+Then set the role:
 
 ```bash
 oc label managedcluster ingress-1 ai-grid/enabled=true ai-grid/role=ingress
