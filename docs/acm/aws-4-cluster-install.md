@@ -775,11 +775,17 @@ troubleshooting note in [§4.2](#42-import-the-spoke-into-acm) — create the
 `ManagedCluster` first, then rerun the import. (The ACM name is arbitrary; this is
 why `inference-1` may not match a cluster whose DNS domain is, say, `if1-spoke`.)
 
-### 5.3 Label the spoke's Submariner gateways
+### 5.3 Verify the spoke's Submariner gateways
+
+Submariner **auto-labels** gateways on self-managed IPI (it has the cluster's cloud
+creds), so there is normally nothing to set — just confirm:
 
 ```bash
-oc --context "$SPOKE_CONTEXT" label node <worker-1> <worker-2> submariner.io/gateway=true
+oc --context "$SPOKE_CONTEXT" get nodes -l submariner.io/gateway=true   # expect ≥1
 ```
+
+Only hand-label where Submariner can't (bare metal / no cloud creds):
+`oc --context "$SPOKE_CONTEXT" label node <worker> submariner.io/gateway=true`.
 
 ### 5.4 Set the role to inference
 
@@ -804,82 +810,129 @@ sample model. The optional `ai-grid/machine-network` note in
 [§4.4](#44-set-the-role-to-ingress) applies here too if GridSites stay
 `Connecting`.
 
-### 5.5 Deploy the CPU sample model
+### 5.5 The sample model (stage-free, served by the public simulator)
 
-Models reach the inference sites either through the provider console (which
-writes to the catalog repository) or by committing an `LLMInferenceService` to a
-namespace labelled `grid.opendatahub.io/allowed=true`. The catalog deploys into
-`ai-grid-internal-models`, which is created already labelled.
-
-> **Fork note.** The direct `LLMInferenceService` path below is
-> **fork-independent**: the sample model is delivered from this repo, which
-> `set-tenant-repo.sh` already repointed to your fork, so no catalog fork is
-> needed. Deploying through the provider console instead requires the catalog
-> fork from [§3.5](#35-create-the-provider-console-secrets).
-
-Fastest end-to-end proof — deploy the bundled sample
+**No manual step — this fork serves the sample model by default.** When
+[§5.4](#54-set-the-role-to-inference) sets `role=inference`, the acm-models
+ApplicationSet delivers
 [apps/acm-models/facebook-opt-125m/10-facebook-opt-125m-cpu.yaml](../../apps/acm-models/facebook-opt-125m/10-facebook-opt-125m-cpu.yaml)
-through the console, or into a labelled namespace on this inference site.
+to the site. The CPU preset's default main runtime is the `rhaii` vLLM image, which
+is blocked without `RHOAI_STAGE_PULL_SECRET` (the model app would sit `Degraded`
+in `ImagePullBackOff`). To prove the grid **without a stage credential**, this fork
+pins the main container to the **public** `ghcr.io/llm-d/llm-d-inference-sim`
+instead — so the model comes up on the quay pull secret alone.
 
-> **Stage-free option — public simulator (this fork's default).** The bundled
-> sample's main runtime is the `rhaii` vLLM image, which is blocked without
-> `RHOAI_STAGE_PULL_SECRET`, so out of the box the model sits in
-> `ImagePullBackOff` (the model app shows `Degraded`). To prove the grid
-> **without** a stage credential, this fork serves the sample via the **public**
-> `ghcr.io/llm-d/llm-d-inference-sim` image — committed in
-> [apps/acm-models/facebook-opt-125m/10-facebook-opt-125m-cpu.yaml](../../apps/acm-models/facebook-opt-125m/10-facebook-opt-125m-cpu.yaml)
-> (delivered to every inference site) and mirrored as a standalone in
-> [docs/acm/examples/facebook-opt-125m-sim.yaml](examples/facebook-opt-125m-sim.yaml).
->
-> **Validated on inference-1 — the open question is resolved.** The grid *does*
-> use the inference scheduler/EPP, but its image is
-> `rhoai/odh-llm-d-router-endpoint-picker` (**not** `rhaii`), so it pulls with the
-> quay secret; likewise the storage-initializer (`rhoai/odh-kserve-storage-initializer`).
-> The **only** blocker is the main vLLM runtime. So the fix **keeps `baseRefs`**
-> (which supplies the scheduler + all grid wiring: gateway, HTTPRoutes, InferencePool,
-> TLS, port 8000, `/health` probes) and overrides **only the main container** to the
-> public sim — dropping `baseRefs` would delete the scheduler and break the dial.
-> Trade-off: random output (`--mode random`) — exercises the full grid path (routing,
-> mTLS, `x-grid-backend`, MaaS auth/metering, the smoke test) but is not real
-> inference. For real inference, revert the main container to the preset default
-> (git history) with a stage secret.
+The swap is **surgical**: keep `baseRefs` (it supplies the inference scheduler/EPP
+and all grid wiring), override **only** the main container's runtime:
 
-For your own project namespace:
-
-```bash
-oc create namespace <project>
-oc label namespace <project> grid.opendatahub.io/allowed=true
+```yaml
+  template:
+    containers:
+      - name: main
+        image: ghcr.io/llm-d/llm-d-inference-sim:v0.7.1   # public — replaces the rhaii vLLM
+        command: ["/app/llm-d-inference-sim"]             # the preset sets a vLLM launcher; replace it
+        args:
+          - --port=8000                                   # InferencePool targetPort; /health probes hit :8000
+          - --model=facebook-opt-125m                     # served id == the ExternalModel targetModel
+          - --mode=random
+          - --ssl-certfile=/var/run/kserve/tls/tls.crt    # the preset mounts the serving cert here
+          - --ssl-keyfile=/var/run/kserve/tls/tls.key
 ```
 
-Then commit/apply a minimal `LLMInferenceService` (CPU preset
-`v3-6-0-kserve-config-llm-template-cpu`, a chat template, and a
-`max_new_tokens` cap) exactly as in
-[AI project onboarding](ai-project-onboarding/README.md). The grid operator
-derives the gateway dial from the published InferenceProvider — nothing else per
-model.
+> **Why keep `baseRefs` (validated on inference-1).** The grid *does* use the
+> inference scheduler/EPP, but its image is `rhoai/odh-llm-d-router-endpoint-picker`
+> (**not** `rhaii`), so it pulls fine — as does the storage-initializer
+> (`rhoai/odh-kserve-storage-initializer`). The **only** stage blocker is the main
+> vLLM runtime. Dropping `baseRefs` would delete the scheduler and break the dial.
+> Trade-off: the sim returns **random** output (`--mode random`) — it exercises the
+> full grid path (routing, mTLS, `x-grid-backend`, MaaS auth/metering, the smoke
+> test) but is not real inference. For real inference, revert the main container to
+> the preset default (git history) and supply `RHOAI_STAGE_PULL_SECRET`.
+
+The sim serves the single id `facebook-opt-125m` (the `ExternalModel` `targetModel`,
+i.e. the name MaaS/tenants send). If a cross-site dial is ever found to send the
+`publishers/…` id (the sim is strict — unknown id ⇒ 404), register both names via a
+`--config` YAML list — see the header of
+[docs/acm/examples/facebook-opt-125m-sim.yaml](examples/facebook-opt-125m-sim.yaml).
+
+**Confirm the swap took** — the main workload runs the public sim and no `rhaii`
+image is present:
+
+```bash
+oc --context "$SPOKE_CONTEXT" -n ai-grid-internal-models get pods \
+  -o jsonpath='{range .items[*]}{range .spec.containers[*]}{.image}{"\n"}{end}{end}' | sort -u
+# expect ghcr.io/llm-d/llm-d-inference-sim (main) + rhoai/odh-llm-d-router-endpoint-picker
+# (scheduler); NO registry.redhat.io/rhaii/* anywhere
+```
+
+> **Other ways to publish a model.** Models also reach a site through the provider
+> console (which writes to the catalog repository — that path needs the catalog fork
+> from [§3.5](#35-create-the-provider-console-secrets)), or by committing your own
+> `LLMInferenceService` into a namespace labelled `grid.opendatahub.io/allowed=true`
+> (`ai-grid-internal-models` is pre-created and pre-labelled). For your own project
+> namespace use the CPU preset `v3-6-0-kserve-config-llm-template-cpu` exactly as in
+> [AI project onboarding](ai-project-onboarding/README.md); the grid operator derives
+> the gateway dial from the published InferenceProvider — nothing else per model.
 
 ### 5.6 Verify inference-1 and the first end-to-end
 
-- On the hub: its Applications Synced and Healthy, Policies Compliant, this
-  member's `GridNetwork` **Active** with the grid ID.
-- On the inference site: every model's provider is Available with metrics, and
-  the dial file lists it on the serving gateway at 443:
+**Hub:** its `inference-1` Applications Synced and Healthy, and the `inference-1`
+Policies Compliant (`oc --context "$HUB_CONTEXT" get policy -A`). The dedicated hub
+has **no** `GridNetwork` CRD — that lives on the site (next).
 
-  ```bash
-  oc get inferenceproviders   # Available, MetricsAvailable=True
-  oc -n redhat-ai-grid get configmap grid-serving-grid-grid-gateway \
-    -o jsonpath='{.data.dial\.json}'
-  ```
+**Inference site:** the model's provider is Available with metrics, the site's
+`GridNetwork` is Active, and the serving-gateway dial lists the model:
 
-- **Model namespace:** `oc -n <project> get networkpolicy` includes
-  `grid-gateway-backend`, `llminference-engine-serving`,
-  `llminference-scheduler-serving` and `rhoai-collector-metrics`; the model's
-  HTTPRoute reports Accepted on `openshift-ai-inference`.
-- **End to end** (now that ingress + one inference exist), as a tenant user
-  through the ingress consumer gateway: the
-  [MaaS smoke test](../maas-oidc-smoke/README.md) gets a chat completion — a 200
-  with the `x-grid-backend` header naming the inference provider. (Leave the live
-  MaaS OIDC smoke test to an authorized operator.)
+```bash
+# InferenceProvider: Available / MetricsAvailable / EndpointLive / MetricsReachable = True
+oc --context "$SPOKE_CONTEXT" get inferenceproviders -A
+# GridNetwork Active with the grid ID (on the SITE, not the hub)
+oc --context "$SPOKE_CONTEXT" get gridnetwork grid
+# dial.json lists the model (site inference-1, mTLS)
+oc --context "$SPOKE_CONTEXT" -n redhat-ai-grid get configmap grid-serving-grid-grid-gateway \
+  -o jsonpath='{.data.dial\.json}'
+```
+
+**Model namespace** (`ai-grid-internal-models`): `oc --context "$SPOKE_CONTEXT" -n
+ai-grid-internal-models get networkpolicy` includes `grid-gateway-backend`,
+`llminference-engine-serving`, `llminference-scheduler-serving` and
+`rhoai-collector-metrics`; the model's HTTPRoute reports `Accepted` on
+`openshift-ai-inference`.
+
+#### End-to-end MaaS OIDC smoke test
+
+Now that ingress + one inference site exist, a tenant can drive a real chat
+completion through the ingress consumer gateway. The bundled
+[MaaS OIDC smoke test](../maas-oidc-smoke/README.md) does the whole flow:
+OIDC login → `/v1/me` → subscription → ephemeral API key → chat completion →
+rate-limit probe. **Run it only as an authorized operator** (it performs a real
+browserless login); contributors run only its input/syntax checks.
+
+Prereqs: local `curl`, `jq`, `sed`, `awk`; the Keycloak test users provisioned; a
+healthy MaaS subscription; the model `Ready` in MaaS
+(`oc --context "$SPOKE_CONTEXT" get externalmodel -A`). The script reads Keycloak
+from the **current** context (namespace `maas-db`, which is on the hub) and the MaaS
+Gateway from `GATEWAY_KUBE_CONTEXT` (the ingress site) — so make the hub current:
+
+```bash
+kubectl config use-context "$HUB_CONTEXT"
+
+EXPECT_MODEL=facebook-opt-125m \
+  GATEWAY_KUBE_CONTEXT='<ingress-context>' \
+  docs/maas-oidc-smoke/scripts/maas-oidc-smoke.sh alice
+```
+
+- `alice` → `grid-tenant-1` (owner subscription → creates a key and does inference);
+  `bob` → `grid-tenant-2`; `carol` is inventory-only (no inference). The script's
+  defaults already target the reference IdPs — no broker/password overrides needed.
+- It **pauses for approval** before the inference and rate-limit requests (answer
+  `y`); set `ASSUME_YES=1` to run unattended.
+- **Expected pass:** `/v1/models` lists `facebook-opt-125m`; a subscription and an
+  ephemeral API key; **chat completion `HTTP 200`** on `facebook-opt-125m` with the
+  `x-grid-backend` header (the response text is random — that's the sim); the
+  rate-limit probe returns **`HTTP 429` (enforced)**; `result: passed`.
+- Clean up the runtime files afterward: `rm -f /tmp/maas-alice-access-token
+  /tmp/maas-alice-api-key` (the API key auto-expires in one hour regardless).
 
 > **Verified end state (inference-1, sim model).** The model app
 > `acm-models-facebook-opt-125m-<site>` is **Synced/Healthy**; the 3 workload pods
