@@ -821,19 +821,28 @@ Fastest end-to-end proof — deploy the bundled sample
 [apps/acm-models/facebook-opt-125m/10-facebook-opt-125m-cpu.yaml](../../apps/acm-models/facebook-opt-125m/10-facebook-opt-125m-cpu.yaml)
 through the console, or into a labelled namespace on this inference site.
 
-> **Stage-free option — public simulator.** The bundled sample pulls its vLLM
-> runtime via the `rhaii` mirror, so it needs `RHOAI_STAGE_PULL_SECRET`. To prove
-> the grid **without** a stage credential, serve the model with the **public**
-> `ghcr.io/llm-d/llm-d-inference-sim` image instead:
+> **Stage-free option — public simulator (this fork's default).** The bundled
+> sample's main runtime is the `rhaii` vLLM image, which is blocked without
+> `RHOAI_STAGE_PULL_SECRET`, so out of the box the model sits in
+> `ImagePullBackOff` (the model app shows `Degraded`). To prove the grid
+> **without** a stage credential, this fork serves the sample via the **public**
+> `ghcr.io/llm-d/llm-d-inference-sim` image — committed in
+> [apps/acm-models/facebook-opt-125m/10-facebook-opt-125m-cpu.yaml](../../apps/acm-models/facebook-opt-125m/10-facebook-opt-125m-cpu.yaml)
+> (delivered to every inference site) and mirrored as a standalone in
 > [docs/acm/examples/facebook-opt-125m-sim.yaml](examples/facebook-opt-125m-sim.yaml).
-> It drops the `baseRefs` preset and names the public image directly, keeping the
-> grid wiring (`openshift-ai-inference` gateway, `model.name`). Trade-off: the
-> simulator returns **random** output (`--mode random`) — it exercises the full
-> grid path (routing, mTLS, `x-grid-backend`, MaaS auth/metering, the smoke test)
-> but is not real inference. On the first inference site, confirm the model pod
-> runs on `ghcr.io/llm-d/...` with no `rhaii` image and `oc get inferenceproviders`
-> reports it Available; if the grid's dial needs the inference scheduler, add a
-> `router.scheduler` block and re-check that its image is not `rhaii`.
+>
+> **Validated on inference-1 — the open question is resolved.** The grid *does*
+> use the inference scheduler/EPP, but its image is
+> `rhoai/odh-llm-d-router-endpoint-picker` (**not** `rhaii`), so it pulls with the
+> quay secret; likewise the storage-initializer (`rhoai/odh-kserve-storage-initializer`).
+> The **only** blocker is the main vLLM runtime. So the fix **keeps `baseRefs`**
+> (which supplies the scheduler + all grid wiring: gateway, HTTPRoutes, InferencePool,
+> TLS, port 8000, `/health` probes) and overrides **only the main container** to the
+> public sim — dropping `baseRefs` would delete the scheduler and break the dial.
+> Trade-off: random output (`--mode random`) — exercises the full grid path (routing,
+> mTLS, `x-grid-backend`, MaaS auth/metering, the smoke test) but is not real
+> inference. For real inference, revert the main container to the preset default
+> (git history) with a stage secret.
 
 For your own project namespace:
 
@@ -871,6 +880,23 @@ model.
   [MaaS smoke test](../maas-oidc-smoke/README.md) gets a chat completion — a 200
   with the `x-grid-backend` header naming the inference provider. (Leave the live
   MaaS OIDC smoke test to an authorized operator.)
+
+> **Verified end state (inference-1, sim model).** The model app
+> `acm-models-facebook-opt-125m-<site>` is **Synced/Healthy**; the 3 workload pods
+> run on `ghcr.io/llm-d/llm-d-inference-sim` and the scheduler on
+> `rhoai/odh-llm-d-router-endpoint-picker` — **no `rhaii` image anywhere**. The
+> `InferenceProvider` reports `Available / MetricsAvailable / EndpointLive /
+> MetricsReachable = True`; the serving-gateway `dial.json` lists the model (site
+> `inference-1`, mTLS, base_path `/publishers/ai-grid-internal-models/models/facebook-opt-125m`);
+> the model namespace has the `grid-gateway-backend`, `llminference-engine-serving`,
+> `llminference-scheduler-serving` and `rhoai-collector-metrics` NetworkPolicies and
+> its HTTPRoute is `Accepted` on `openshift-ai-inference`; all `inference-1` Policies
+> are **Compliant**; the site `GridNetwork` is **Active** with the grid ID; and the
+> **ingress** site's `dial.json` already lists `inference-1` as a serving peer
+> (`router-default.apps.<site>…:443`) — cross-site routing is wired. The sim serves
+> the single id `facebook-opt-125m` (the `ExternalModel` `targetModel`; a direct
+> request returns 200). The OIDC chat-completion smoke test (200 + `x-grid-backend`)
+> is the authorized operator's final step.
 
 ## 6. Spoke 3 — inference-2
 
