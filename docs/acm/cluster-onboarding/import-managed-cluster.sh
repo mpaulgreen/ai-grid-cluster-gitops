@@ -122,7 +122,7 @@ if [ -z "$hub_context" ]; then
 fi
 
 context_exists() {
-  kubectl config get-contexts -o name | grep -Fxq -- "$1"
+  kubectl config get-contexts -o name | grep -Fx -- "$1" >/dev/null
 }
 
 context_exists "$hub_context" || die "hub context not found: $hub_context"
