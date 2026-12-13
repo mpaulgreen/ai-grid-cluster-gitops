@@ -1026,6 +1026,60 @@ stage-free sim model (delivered automatically), §5.6 verify.
 > chat completion `HTTP 200` on `facebook-opt-125m` and the rate-limit probe `HTTP
 > 429` enforced.
 
+### 6.4 Confirm both inference sites serve (active/active)
+
+With two inference sites joined, confirm the consumer gateway actually serves from
+**both** — not just that both are healthy and listed in the dial. A plain request
+loop alone is inconclusive (if routing were active/passive it would all land on one
+site even though both are fine), so pair a header tally with a **pod-level** counter.
+
+**Prereq:** a tenant API key (authorized operator — the [§5.6](#end-to-end-maas-oidc-smoke-test)
+smoke test mints one at `/tmp/maas-<user>-api-key`). Use `max_tokens: 1` so each probe
+costs ~2 tokens and the subscription rate limit is a non-issue. Set `GW` to the MaaS
+gateway URL and `KEY` to the key.
+
+Every completion response names the site that served it — `x-grid-site` /
+`x-grid-provider-site` — plus `x-grid-backend` (the dial id) and `via: 1.1 praxis, 1.1
+praxis` (the consumer → provider gateway hops).
+
+**Test 1 — distribution tally.** Fire a batch and tally `x-grid-site`; expect **both**
+sites and all `HTTP 200` (≈50/50 = active/active):
+
+```bash
+for i in $(seq 1 40); do
+  curl -sS -o /dev/null -D - -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+    "$GW/v1/chat/completions" \
+    -d '{"model":"facebook-opt-125m","max_tokens":1,"messages":[{"role":"user","content":"hi"}]}'
+done 2>/dev/null | awk 'tolower($1)=="x-grid-site:"{print $2}' | sort | uniq -c
+# e.g.  19 inference-1 / 21 inference-2
+```
+
+**Test 2 — pod-level ground truth.** The header could in principle be a gateway label,
+so corroborate at the serving pods: the sim exposes `vllm:e2e_request_latency_seconds_count`.
+Snapshot each site's summed counter **before** and **after** a batch; the per-site
+**delta must equal that site's header tally**:
+
+```bash
+site_count() {   # sum the request counter across a site's model pods
+  for p in $(oc --context "$1" -n ai-grid-internal-models get pods -o name | grep kserve | grep -v scheduler); do
+    oc --context "$1" -n ai-grid-internal-models exec "${p#pod/}" -c main -- \
+      sh -c 'curl -sk https://localhost:8000/metrics | awk "/^vllm:e2e_request_latency_seconds_count/{s+=\$NF} END{print s+0}"'
+  done | awk '{s+=$1} END{print s+0}'
+}
+# record site_count <inference-1-context> and site_count <inference-2-context> before,
+# run Test 1's loop, record both again; each delta should match that site's tally.
+# observed: inference-1 delta 7 == header 7 ; inference-2 delta 13 == header 13.
+```
+
+An exact match proves both sites' **models** physically served the requests — the grid
+routes active/active across the two regions.
+
+> **Optional failover drill (not run here).** To show one site carrying 100% while the
+> other is down: the model `Deployment` is reconciled by its `LLMInferenceService`, so
+> `oc scale deploy/...` is **auto-reverted by KServe in seconds** — scale the LLMISVC
+> `replicas` instead, and first disable that model app's Argo `selfHeal`
+> (`spec.syncPolicy.automated`) so it isn't synced back; restore by re-enabling sync.
+
 ## 7. Day-2 notes
 
 - **Back up the grid ID and CA together.** The grid ID lives in the hub's
