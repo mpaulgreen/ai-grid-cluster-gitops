@@ -42,6 +42,26 @@ spec:
             perses:
               url: https://perses.openshift-cluster-observability-operator.svc:8080
               project: redhat-ods-monitoring
+            # Deploy-model wizard Hardware choices. Overrides the chart default so the CPU
+            # choice uses a PUBLIC vLLM CPU image (upstream, pullable with no stage secret)
+            # instead of the blocked registry.redhat.io/rhaii/vllm-cpu-rhel9. Validated on
+            # inference-1: serves facebook/opt-125m and SmolLM2-135M-Instruct (real chat)
+            # through the KServe LLMInferenceService path. The nvidia-gpu entry is unchanged
+            # (empty image = KServe's default GPU vLLM).
+            models:
+              hardware:
+                - id: nvidia-gpu
+                  label: NVIDIA GPU
+                  description: For clusters with NVIDIA GPUs.
+                  accelerator: nvidia.com/gpu
+                  defaults: { accelerators: 1, cpu: "2", memory: 16Gi }
+                - id: cpu
+                  label: CPU only
+                  description: For x86_64 clusters without GPUs.
+                  image: docker.io/vllm/vllm-openai-cpu@sha256:ad2d073b2ff1b755e0d0b9e33a581bfcbadde22c13a073af1dfff1d553119d38
+                  imageName: vLLM CPU 0.27.0 (upstream, public)
+                  env: { OMP_NUM_THREADS: "4", VLLM_CPU_KVCACHE_SPACE: "4" }
+                  defaults: { cpu: "4", memory: 8Gi }
           backend:
             # Add to AI Grid and Remove patch ManagedCluster labels. The chart's
             # ValidatingAdmissionPolicy limits the backend to the ai-grid/* and
