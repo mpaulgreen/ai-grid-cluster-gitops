@@ -953,18 +953,78 @@ EXPECT_MODEL=facebook-opt-125m \
 
 ## 6. Spoke 3 — inference-2
 
-Identical to [§5](#5-spoke-2--inference-1). Provision a third cluster, then
-repeat §5.2–§5.6 with:
+A second inference site. Its role, model and verification are **identical to
+[§5](#5-spoke-2--inference-1)** — repeat §5.2–§5.6 with:
 
 ```bash
 export SPOKE_CONTEXT='<inference-2-context>'
 export CLUSTER_NAME='inference-2'
 ```
 
-Nothing differs between inference sites — same role, same model, same
-verification. After it joins, the ingress consumer gateway routes across **both**
-inference providers (the dial file and `x-grid-backend` header will name whichever
-one served a given request).
+Nothing differs in the fan-out between inference sites. After it joins, the ingress
+consumer gateway routes across **both** inference providers — the serving-gateway
+`dial.json` and the `x-grid-backend` response header name whichever one served a
+given request.
+
+This fork's inference-2 was placed in a **second AWS region** (the home region's
+Elastic-IP quota was exhausted). A cross-region inference spoke needs **no change to
+the role/model fan-out** — only the pre-provision and cert details below differ.
+
+### 6.1 Why a second region, and what it changes
+
+- **Elastic-IP quota is per region.** Each IPI cluster's NAT gateways consume **one
+  Elastic IP per AZ** (3 for a 3-AZ install). When a region's EIP quota is full the
+  install dies at the network stage — `NatGatewaysReconciliationFailed` /
+  `AddressLimitExceeded` — and freed IPs don't help if they're all in use by other
+  clusters in a shared account. Because the quota is **per region**, a fresh region
+  has its own pool; that is the simplest escape. (To stay in a capped region instead,
+  a **single-AZ** `install-config.yaml` — one zone in both `controlPlane` and
+  `compute` — drops a spoke to **1** NAT gateway / **1** EIP, trading intra-cluster
+  AZ redundancy.)
+- **Pod/Service CIDRs: nothing to set.** Submariner here runs **Globalnet**
+  ([apps/acm/manifests/submariner](../../apps/acm/manifests/submariner), range
+  `242.0.0.0/8`), which hands each joined cluster a global CIDR — so a cross-region
+  spoke keeps the **default** OpenShift CIDRs and still joins with no overlap. Leave
+  `networking:` at the installer defaults.
+- **DNS is global.** Route53 is a global service and the parent hosted zone is
+  unchanged, so `baseDomain` stays the same and `api.<cluster>.<domain>` resolves
+  regardless of the cluster's region.
+
+### 6.2 Pre-onboard certs — identical steps, one region field
+
+Install Let's Encrypt on the spoke's **ingress + API server before onboarding** (as
+on inference-1), then label `ai-grid/platform-cert-manager=true` **before** the role
+so `rhoai` adopts it ([§5.4](#54-set-the-role-to-inference)). The **only**
+cross-region change is the cert-manager Route53 DNS-01 solver's `region:` field — set
+it to the spoke's region. The Route53 **hosted-zone ID is unchanged** (the zone is
+global), and cert-manager must still be pointed at **public** recursive nameservers
+(`--dns01-recursive-nameservers=8.8.8.8:53,1.1.1.1:53` +
+`--dns01-recursive-nameservers-only=true`) so DNS-01 validates against the public
+parent zone, not the installer's private per-region zone.
+
+### 6.3 Onboard and verify — identical to §5.2–§5.6
+
+Region changes none of these: §5.2 import (use the **ManagedCluster-first** workaround
+from [§4.2](#42-import-the-spoke-into-acm) — the import-controller GC race is
+region-independent), §5.3 gateways (Submariner **auto-labels on IPI in any region**;
+the add-on brings up the **cross-region cable** to the broker, so confirm the hub's
+`managedclusteraddon submariner` for this cluster is `Available`), §5.4 labels
+(`platform-cert-manager=true` **then** `enabled=true role=inference`), §5.5 the
+stage-free sim model (delivered automatically), §5.6 verify.
+
+> **Verified end state (inference-2, second region).** ManagedCluster `inference-2`
+> is `JOINED=True AVAILABLE=True`; its Argo apps are Synced/Healthy and its Policies
+> Compliant; Submariner auto-labeled the gateways and the **cross-region cable** is
+> `Available`. The site `InferenceProvider` reports `Available / Ready /
+> MetricsAvailable / EndpointLive / MetricsReachable = True`; the site `GridNetwork`
+> is `phase: Active` with the grid ID and every peer condition True (its identity is a
+> cert-manager Certificate `grid-site-inference-2`); the model runs on
+> `ghcr.io/llm-d/llm-d-inference-sim` + `rhoai/odh-llm-d-router-endpoint-picker`
+> (**no `rhaii`**). The **ingress** `dial.json` now lists **both** `inference-1` and
+> `inference-2` as serving peers (`router-default.apps.<site>…:443`, mTLS) — the
+> consumer gateway routes across both. The MaaS OIDC smoke test passes end to end:
+> chat completion `HTTP 200` on `facebook-opt-125m` and the rate-limit probe `HTTP
+> 429` enforced.
 
 ## 7. Day-2 notes
 
