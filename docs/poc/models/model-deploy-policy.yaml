@@ -1,0 +1,188 @@
+# ============================================================================
+# Deploy model "acm-e2e-cpu" via standalone ACM Policies created DIRECTLY on the
+# HUB (no Argo / no Git).  Apply on the hub:  oc apply -f model-deploy-policy.yaml
+#
+# Wraps the REAL catalog CRs for e2e-ccp-cpu (mpaulgreen/ai-grid-shared-catalog,
+# main), renamed to acm-e2e-cpu so it co-exists with the catalog's own model:
+#   - serving  (inference sites): LLMInferenceService + NetworkPolicy
+#                                 ns ai-grid-internal-models
+#   - catalog  (ingress site):    ExternalModel + MaaSModelRef
+#                                 ns models-as-a-service
+# ACM's policy-propagator copies each onto the matching clusters by ai-grid/role.
+# remediationAction: enforce => created & maintained; pruneObjectBehavior:
+# DeleteIfCreated => `oc delete policy ...` removes the model again.
+# ============================================================================
+---
+apiVersion: v1
+kind: Namespace
+metadata: { name: custom-model-policies }
+---
+apiVersion: cluster.open-cluster-management.io/v1beta2
+kind: ManagedClusterSetBinding
+metadata: { name: global, namespace: custom-model-policies }
+spec: { clusterSet: global }
+---
+# ========== Placement A — inference sites (serve the model) ==========
+apiVersion: cluster.open-cluster-management.io/v1beta1
+kind: Placement
+metadata: { name: acm-e2e-cpu-serving, namespace: custom-model-policies }
+spec:
+  clusterSets: [global]
+  predicates:
+  - requiredClusterSelector:
+      labelSelector:
+        matchLabels: { ai-grid/enabled: "true" }
+        matchExpressions:
+        - { key: ai-grid/role, operator: In, values: [inference, combined] }
+        # To pin to ONE site, add:  - { key: name, operator: In, values: [inference-1] }
+---
+# ========== Placement B — ingress site (register the model for MaaS) ==========
+apiVersion: cluster.open-cluster-management.io/v1beta1
+kind: Placement
+metadata: { name: acm-e2e-cpu-catalog, namespace: custom-model-policies }
+spec:
+  clusterSets: [global]
+  predicates:
+  - requiredClusterSelector:
+      labelSelector:
+        matchLabels: { ai-grid/enabled: "true" }
+        matchExpressions:
+        - { key: ai-grid/role, operator: In, values: [ingress, combined] }
+---
+apiVersion: policy.open-cluster-management.io/v1
+kind: PlacementBinding
+metadata: { name: acm-e2e-cpu-serving, namespace: custom-model-policies }
+placementRef: { apiGroup: cluster.open-cluster-management.io, kind: Placement, name: acm-e2e-cpu-serving }
+subjects:
+- { apiGroup: policy.open-cluster-management.io, kind: Policy, name: acm-e2e-cpu-serving }
+---
+apiVersion: policy.open-cluster-management.io/v1
+kind: PlacementBinding
+metadata: { name: acm-e2e-cpu-catalog, namespace: custom-model-policies }
+placementRef: { apiGroup: cluster.open-cluster-management.io, kind: Placement, name: acm-e2e-cpu-catalog }
+subjects:
+- { apiGroup: policy.open-cluster-management.io, kind: Policy, name: acm-e2e-cpu-catalog }
+---
+# ========== Policy A — serving (LLMInferenceService + NetworkPolicy) ==========
+apiVersion: policy.open-cluster-management.io/v1
+kind: Policy
+metadata: { name: acm-e2e-cpu-serving, namespace: custom-model-policies }
+spec:
+  disabled: false
+  remediationAction: enforce
+  policy-templates:
+  - objectDefinition:
+      apiVersion: policy.open-cluster-management.io/v1
+      kind: ConfigurationPolicy
+      metadata: { name: acm-e2e-cpu-serving }
+      spec:
+        remediationAction: enforce
+        severity: high
+        pruneObjectBehavior: DeleteIfCreated
+        evaluationInterval: { compliant: watch, noncompliant: watch }
+        object-templates:
+        - complianceType: musthave
+          objectDefinition:
+            apiVersion: serving.kserve.io/v1alpha2
+            kind: LLMInferenceService
+            metadata:
+              name: acm-e2e-cpu
+              namespace: ai-grid-internal-models
+              annotations:
+                ai-grid/clusters: inference-1,inference-2
+                ai-grid/version: "1"
+                openshift.io/description: Shared-env e2e CPU model (SmolLM2-135M)
+                openshift.io/display-name: acm-e2e-cpu
+              labels:
+                ai-grid/model: acm-e2e-cpu
+                app.kubernetes.io/managed-by: ai-grid-provider-backend
+            spec:
+              model: { name: acm-e2e-cpu, uri: hf://HuggingFaceTB/SmolLM2-135M-Instruct }
+              replicas: 1
+              router:
+                gateway:
+                  refs:
+                  - { name: openshift-ai-inference, namespace: openshift-ingress }
+                route: {}
+                scheduler: {}
+              template:
+                containers:
+                - name: main
+                  image: docker.io/vllm/vllm-openai-cpu@sha256:ad2d073b2ff1b755e0d0b9e33a581bfcbadde22c13a073af1dfff1d553119d38
+                  env:
+                  - { name: OMP_NUM_THREADS, value: "4" }
+                  - { name: VLLM_CPU_KVCACHE_SPACE, value: "4" }
+                  resources:
+                    limits: { cpu: "4", memory: 8Gi }
+                    requests: { cpu: "1", memory: 4Gi }
+        - complianceType: musthave
+          objectDefinition:
+            apiVersion: networking.k8s.io/v1
+            kind: NetworkPolicy
+            metadata:
+              name: acm-e2e-cpu-grid
+              namespace: ai-grid-internal-models
+              labels:
+                ai-grid/model: acm-e2e-cpu
+                app.kubernetes.io/managed-by: ai-grid-provider-backend
+            spec:
+              podSelector: { matchLabels: { app.kubernetes.io/name: acm-e2e-cpu } }
+              policyTypes: [Ingress]
+              ingress:
+              - from:
+                - namespaceSelector:
+                    matchLabels: { kubernetes.io/metadata.name: redhat-ai-grid }
+                ports:
+                - { port: 8000, protocol: TCP }
+                - { port: 9090, protocol: TCP }
+---
+# ========== Policy B — catalog (ExternalModel + MaaSModelRef) ==========
+apiVersion: policy.open-cluster-management.io/v1
+kind: Policy
+metadata: { name: acm-e2e-cpu-catalog, namespace: custom-model-policies }
+spec:
+  disabled: false
+  remediationAction: enforce
+  policy-templates:
+  - objectDefinition:
+      apiVersion: policy.open-cluster-management.io/v1
+      kind: ConfigurationPolicy
+      metadata: { name: acm-e2e-cpu-catalog }
+      spec:
+        remediationAction: enforce
+        severity: high
+        pruneObjectBehavior: DeleteIfCreated
+        evaluationInterval: { compliant: watch, noncompliant: watch }
+        object-templates:
+        - complianceType: musthave
+          objectDefinition:
+            apiVersion: inference.opendatahub.io/v1alpha1
+            kind: ExternalModel
+            metadata:
+              name: acm-e2e-cpu
+              namespace: models-as-a-service
+              labels:
+                ai-grid/model: acm-e2e-cpu
+                app.kubernetes.io/managed-by: ai-grid-provider-backend
+            spec:
+              externalProviderRefs:
+              - apiFormat: openai-chat
+                path: /v1/chat/completions
+                ref: { name: grid-provider }
+                targetModel: acm-e2e-cpu
+                weight: 1
+        - complianceType: musthave
+          objectDefinition:
+            apiVersion: maas.opendatahub.io/v1alpha1
+            kind: MaaSModelRef
+            metadata:
+              name: acm-e2e-cpu
+              namespace: models-as-a-service
+              annotations:
+                openshift.io/description: Shared-env e2e CPU model (SmolLM2-135M)
+                openshift.io/display-name: acm-e2e-cpu
+              labels:
+                ai-grid/model: acm-e2e-cpu
+                app.kubernetes.io/managed-by: ai-grid-provider-backend
+            spec:
+              modelRef: { kind: ExternalModel, name: acm-e2e-cpu }
