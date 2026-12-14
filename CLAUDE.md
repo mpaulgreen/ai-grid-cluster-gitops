@@ -37,6 +37,13 @@ spokes. Argo CD on the hub reconciles this fork; two labels on a `ManagedCluster
 - **Serve console-deployed models:**
   [docs/acm/provider-console-model-serving.md](docs/acm/provider-console-model-serving.md)
   (run models created from the console on the public vLLM CPU image).
+- **Deploy a model + wire MaaS without GitOps** (standalone ACM Policies applied
+  straight on the hub): [docs/poc/models/model-deploy-policy.yaml](docs/poc/models/model-deploy-policy.yaml)
+  (serving: `LLMInferenceService` + `NetworkPolicy` → inference; catalog:
+  `ExternalModel` + `MaaSModelRef` → ingress) and
+  [docs/poc/subs/sub-deploy-policy.yaml](docs/poc/subs/sub-deploy-policy.yaml)
+  (`MaaSSubscription` + `MaaSAuthPolicy` → ingress). Proven end-to-end (chat 200 +
+  rate-limit 429). See gotcha #11.
 
 ## Hard-won gotchas (don't rediscover these)
 
@@ -94,6 +101,18 @@ spokes. Argo CD on the hub reconciles this fork; two labels on a `ManagedCluster
     subscription to a different org, **delete + recreate**; set the annotation
     `maas.opendatahub.io/retain-api-keys-on-delete: "true"` first to preserve its API
     keys across the recreate.
+11. **A model (and its MaaS wiring) can be delivered by an ACM Policy applied
+    directly on the hub — no Argo/Git.** Wrap the catalog CRs in a `Policy` →
+    `ConfigurationPolicy`, split by `ai-grid/role`: serving (`LLMInferenceService` +
+    `NetworkPolicy`) → `inference,combined`; catalog (`ExternalModel` + `MaaSModelRef`)
+    and the subscription (`MaaSSubscription` + `MaaSAuthPolicy`) → `ingress,combined`.
+    ACM's propagator fans them to the spokes exactly as for the GitOps-delivered
+    policies — **GitOps delivers to the hub; ACM delivers hub→spokes** either way.
+    Working examples in `docs/poc/`. **Testing gotcha:** `maas-oidc-smoke.sh` mints an
+    *un-targeted* API key, so when a user has several subscriptions the gateway binds it
+    to a default one and `EXPECT_MODEL` can fail on the wrong model — prove a specific
+    model with a **subscription-scoped** key (from the MaaS portal) and a direct
+    `curl $GW/v1/chat/completions`.
 
 ## Validate before pushing (no cluster contact)
 
