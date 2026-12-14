@@ -29,6 +29,15 @@ spokes. Argo CD on the hub reconciles this fork; two labels on a `ManagedCluster
 - **Bootstrap** a dedicated hub with `BOOTSTRAP_PROFILE=dedicated-hub ./bootstrap.sh`
   (needs `RHOAI_QUAY_PULL_SECRET`).
 
+### Provider console / multi-tenancy
+
+- **Add an independent console tenant:**
+  [docs/acm/provider-console-add-independent-tenant.md](docs/acm/provider-console-add-independent-tenant.md)
+  (own upstream realm → saas broker IdP → subscription, then smoke test).
+- **Serve console-deployed models:**
+  [docs/acm/provider-console-model-serving.md](docs/acm/provider-console-model-serving.md)
+  (run models created from the console on the public vLLM CPU image).
+
 ## Hard-won gotchas (don't rediscover these)
 
 1. **`oc get applications` is shadowed.** Once ACM installs, its
@@ -71,6 +80,20 @@ spokes. Argo CD on the hub reconciles this fork; two labels on a `ManagedCluster
    **dedicated hub has no GridNetwork CRD** (GridNetworks live on sites);
    `SITES=0` on an ingress-only `GridNetwork` is expected until an inference peer
    with models joins; MetalLB is skipped on AWS (cloud LBs).
+9. **Each console tenant needs its OWN upstream realm.** Reusing one `*-idp` realm
+   across tenants collides on the user **email**: the saas broker's first-broker-login
+   `idp-create-user-if-unique = REQUIRED` halts a headless login (*"stopped before the
+   registered redirect URI"*) once that upstream email already has a saas shadow
+   account from another tenant. Mirror
+   `apps/keycloak/components/examples/grid-tenant-1-idp-realm.json` per tenant with a
+   distinct user email, and **omit the `components` block** (its JKS keystore only
+   exists for tenant-1) so Keycloak generates default signing keys. Full flow:
+   [docs/acm/provider-console-add-independent-tenant.md](docs/acm/provider-console-add-independent-tenant.md).
+10. **`MaaSSubscription.spec.organization.id` is immutable.** The webhook rejects an
+    in-place patch, so an Argo sync that changes it stays OutOfSync. To move a
+    subscription to a different org, **delete + recreate**; set the annotation
+    `maas.opendatahub.io/retain-api-keys-on-delete: "true"` first to preserve its API
+    keys across the recreate.
 
 ## Validate before pushing (no cluster contact)
 
