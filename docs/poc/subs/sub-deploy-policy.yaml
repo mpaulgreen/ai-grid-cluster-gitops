@@ -1,0 +1,107 @@
+# ============================================================================
+# Wire the MaaS consumer path for model "acm-e2e-cpu": a standalone ACM Policy
+# on the HUB (no Argo/Git) that delivers a MaaSSubscription + MaaSAuthPolicy to
+# the ingress site (ns models-as-a-service), authorizing a tenant org's
+# ai-grid-users group to call acm-e2e-cpu with an API key.
+# Modeled on catalog/subscriptions/grid-tenant-1-chat.yaml.
+#
+# RUNTIME DATA: the org id is environment-specific (Keycloak), so it is a
+# PLACEHOLDER here to keep this public repo free of runtime data (see CLAUDE.md).
+# Substitute the real Grid Tenant 1 org id at apply time — it is NOT committed:
+#
+#   ORG=<grid-tenant-1 org id>   # from the provider console, or CLAUDE.local.md
+#   sed "s|<GRID_TENANT_1_ORG_ID>|$ORG|g" docs/poc/subs/sub-deploy-policy.yaml \
+#     | oc --context <hub> apply -f -
+# ============================================================================
+---
+apiVersion: v1
+kind: Namespace
+metadata: { name: custom-model-policies }
+---
+apiVersion: cluster.open-cluster-management.io/v1beta2
+kind: ManagedClusterSetBinding
+metadata: { name: global, namespace: custom-model-policies }
+spec: { clusterSet: global }
+---
+# ========== Placement — ingress site (MaaS entry point) ==========
+apiVersion: cluster.open-cluster-management.io/v1beta1
+kind: Placement
+metadata: { name: acm-e2e-cpu-subscription, namespace: custom-model-policies }
+spec:
+  clusterSets: [global]
+  predicates:
+  - requiredClusterSelector:
+      labelSelector:
+        matchLabels: { ai-grid/enabled: "true" }
+        matchExpressions:
+        - { key: ai-grid/role, operator: In, values: [ingress, combined] }
+---
+apiVersion: policy.open-cluster-management.io/v1
+kind: PlacementBinding
+metadata: { name: acm-e2e-cpu-subscription, namespace: custom-model-policies }
+placementRef: { apiGroup: cluster.open-cluster-management.io, kind: Placement, name: acm-e2e-cpu-subscription }
+subjects:
+- { apiGroup: policy.open-cluster-management.io, kind: Policy, name: acm-e2e-cpu-subscription }
+---
+# ========== Policy — subscription (MaaSSubscription + MaaSAuthPolicy) ==========
+apiVersion: policy.open-cluster-management.io/v1
+kind: Policy
+metadata: { name: acm-e2e-cpu-subscription, namespace: custom-model-policies }
+spec:
+  disabled: false
+  remediationAction: enforce
+  policy-templates:
+  - objectDefinition:
+      apiVersion: policy.open-cluster-management.io/v1
+      kind: ConfigurationPolicy
+      metadata: { name: acm-e2e-cpu-subscription }
+      spec:
+        remediationAction: enforce
+        severity: high
+        pruneObjectBehavior: DeleteIfCreated
+        evaluationInterval: { compliant: watch, noncompliant: watch }
+        object-templates:
+        - complianceType: musthave
+          objectDefinition:
+            apiVersion: maas.opendatahub.io/v1alpha1
+            kind: MaaSSubscription
+            metadata:
+              name: acm-e2e-cpu-chat
+              namespace: models-as-a-service
+              annotations:
+                ai-grid/version: "2"
+                maas.opendatahub.io/retain-api-keys-on-delete: "true"
+                openshift.io/description: ACM-Policy chat subscription for acm-e2e-cpu (SmolLM2-135M-Instruct)
+                openshift.io/display-name: acm-e2e-cpu-chat
+            spec:
+              modelRefs:
+              - name: acm-e2e-cpu
+                namespace: models-as-a-service
+                tokenRateLimits:
+                - limit: 200
+                  window: 1m
+              organization:
+                id: "<GRID_TENANT_1_ORG_ID>"
+              owner:
+                groups:
+                - name: "<GRID_TENANT_1_ORG_ID>/ai-grid-users"
+                users: []
+              priority: 0
+        - complianceType: musthave
+          objectDefinition:
+            apiVersion: maas.opendatahub.io/v1alpha1
+            kind: MaaSAuthPolicy
+            metadata:
+              name: acm-e2e-cpu-chat-policy
+              namespace: models-as-a-service
+              labels:
+                ai-grid/subscription: acm-e2e-cpu-chat
+                app.kubernetes.io/managed-by: ai-grid-provider-backend
+            spec:
+              modelRefs:
+              - name: acm-e2e-cpu
+                namespace: models-as-a-service
+              subjects:
+                groups:
+                - name: "<GRID_TENANT_1_ORG_ID>/ai-grid-users"
+                users: []
